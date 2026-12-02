@@ -323,13 +323,13 @@ ADD_CREDENTIAL_USERNAME = "Account name to store as the credential's user."
 
 ADD_CREDENTIAL_SECRET = "Exact credential value to store, including any meaningful whitespace."
 
-ADD_CREDENTIAL_REALM = "Account domain or realm, when known. Omit when unknown."
+ADD_CREDENTIAL_REALM = "Account domain or realm. Omit when unknown."
 
-ADD_CREDENTIAL_SECRET_TYPE = "Secret type recorded by Cobalt Strike, when known. Omit when unknown."
+ADD_CREDENTIAL_SECRET_TYPE = "Secret type recorded by Cobalt Strike. Omit when unknown."
 
-ADD_CREDENTIAL_HOST = "Host associated with the credential, when known. Omit when unknown."
+ADD_CREDENTIAL_HOST = "Host associated with the credential. Omit when unknown."
 
-ADD_CREDENTIAL_SOURCE = "Where the credential came from, when known. Omit when unknown."
+ADD_CREDENTIAL_SOURCE = "Where the credential came from. Omit when unknown."
 
 ADD_CREDENTIAL_NOTE = "Optional note to store with the credential."
 
