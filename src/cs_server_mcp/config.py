@@ -63,10 +63,12 @@ _CONFIG_SECTIONS: Mapping[str, frozenset[str]] = {
     ),
     "artifacts": frozenset({"directory"}),
     "commands": frozenset({"default", "allow", "ask", "deny"}),
+    "writes": frozenset({"default", "allow", "ask", "deny"}),
 }
 _SECTION_FIELD_PREFIXES: Mapping[str, str] = {
     "artifacts": "artifacts_",
     "commands": "commands_",
+    "writes": "writes_",
 }
 
 
@@ -85,8 +87,12 @@ LIST_LIMITS: Mapping[str, ListLimits] = {
     "commands": ListLimits(default=50, maximum=100),
     "command_executions": ListLimits(default=10, maximum=50),
     "artifacts": ListLimits(default=10, maximum=50),
+    "listeners": ListLimits(default=20, maximum=100),
+    "task_details": ListLimits(default=5, maximum=20),
     "credentials": ListLimits(default=10, maximum=50),
     "downloads": ListLimits(default=10, maximum=50),
+    "keystrokes": ListLimits(default=20, maximum=100),
+    "payload_store": ListLimits(default=20, maximum=100),
     "screenshots": ListLimits(default=10, maximum=50),
 }
 
@@ -104,6 +110,7 @@ class Settings:
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES
     output_wait_seconds: float = DEFAULT_OUTPUT_WAIT_SECONDS
     command_policy: CommandPolicy = field(default_factory=CommandPolicy)
+    write_policy: CommandPolicy = field(default_factory=CommandPolicy)
     session_idle_timeout_seconds: float = DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS
     artifacts_directory: Path = field(
         default_factory=lambda: Path.cwd() / DEFAULT_ARTIFACTS_DIRECTORY
@@ -180,6 +187,50 @@ class _CommandPolicyModel(BaseModel):
         )
 
 
+def _parse_write_names(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError("must be a list")
+    names: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str):
+            raise ValueError("entries must be tool name globs")
+        name = entry.strip()
+        if not name:
+            raise ValueError("must not be empty")
+        if name.startswith("group:"):
+            raise ValueError("must be a tool name glob, not a group rule")
+        names.append(name)
+    return names
+
+
+def _parse_write_env_names(value: str) -> list[str]:
+    return [entry.strip() for entry in value.split(",") if entry.strip()]
+
+
+class _WritePolicyModel(BaseModel):
+    """Tool-name globs for non-command write operations. Groups do not apply to tools."""
+
+    model_config = ConfigDict(extra="forbid")
+    default: Literal["allow", "ask", "deny"] = "ask"
+    allow: list[str] = Field(default_factory=list)
+    ask: list[str] = Field(default_factory=list)
+    deny: list[str] = Field(default_factory=list)
+
+    @field_validator("allow", "ask", "deny", mode="before")
+    @classmethod
+    def rules(cls, value: Any) -> Any:
+        return _parse_write_names(value)
+
+    def to_policy(self) -> CommandPolicy:
+        return CommandPolicy(
+            default=self.default,
+            **{
+                tier: tuple(CommandRule(name) for name in getattr(self, tier))
+                for tier in ("allow", "ask", "deny")
+            },
+        )
+
+
 class _SettingsModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -200,6 +251,7 @@ class _SettingsModel(BaseModel):
         default=DEFAULT_OUTPUT_WAIT_SECONDS, ge=0, le=MAX_OUTPUT_WAIT_SECONDS, allow_inf_nan=False
     )
     command_policy: _CommandPolicyModel = Field(default_factory=_CommandPolicyModel)
+    write_policy: _WritePolicyModel = Field(default_factory=_WritePolicyModel)
     session_idle_timeout_seconds: float = Field(
         default=DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS, ge=60, allow_inf_nan=False
     )
@@ -260,8 +312,12 @@ class _SettingsModel(BaseModel):
         return value
 
     def to_settings(self) -> Settings:
-        values = self.model_dump(exclude={"command_policy"})
-        return Settings(**values, command_policy=self.command_policy.to_policy())
+        values = self.model_dump(exclude={"command_policy", "write_policy"})
+        return Settings(
+            **values,
+            command_policy=self.command_policy.to_policy(),
+            write_policy=self.write_policy.to_policy(),
+        )
 
 
 class _EnvOverrideSettings(BaseSettings):
@@ -273,6 +329,7 @@ class _EnvOverrideSettings(BaseSettings):
 
     session_idle_timeout_seconds: float | None = None
     commands_default: str | None = None
+    writes_default: str | None = None
 
     url: str | None = None
     username: str | None = None
@@ -302,6 +359,8 @@ def _optional_mapping(value: Any, *, name: str) -> dict[str, Any]:
 def _config_location(field_name: str) -> str:
     if field_name == "command_policy":
         return "commands"
+    if field_name == "write_policy":
+        return "writes"
     for section, keys in _CONFIG_SECTIONS.items():
         prefix = _SECTION_FIELD_PREFIXES.get(section, "")
         for key in keys:
@@ -354,6 +413,9 @@ def _flatten_config_mapping(data: dict[str, Any]) -> dict[str, Any]:
         if section == "commands":
             values["command_policy"] = dict(entries)
             continue
+        if section == "writes":
+            values["write_policy"] = dict(entries)
+            continue
         prefix = _SECTION_FIELD_PREFIXES.get(section, "")
         values.update(
             {f"{prefix}{key}": value for key, value in entries.items() if value is not None}
@@ -370,17 +432,27 @@ def settings_from_mapping(data: dict[str, Any], *, env_overrides: bool = True) -
 
 def _with_env_overrides(values: dict[str, Any]) -> dict[str, Any]:
     overrides = _env_overrides()
-    policy = dict(values["command_policy"])
-    default = overrides.pop("commands_default", None)
-    if default is not None:
-        policy["default"] = default
-    for tier in ("allow", "ask", "deny"):
-        # Not via _EnvOverrideSettings: its env_ignore_empty would drop CS_MCP_COMMANDS_ALLOW=,
-        # which deliberately clears the YAML list.
-        env = os.getenv(f"CS_MCP_COMMANDS_{tier.upper()}")
-        if env is not None:
-            policy[tier] = parse_env_rules(env)
-    return {**values, **overrides, "command_policy": policy}
+    policies = {}
+    for field_name, env_prefix, default_key in (
+        ("command_policy", "COMMANDS", "commands_default"),
+        ("write_policy", "WRITES", "writes_default"),
+    ):
+        policy = dict(values[field_name])
+        default = overrides.pop(default_key, None)
+        if default is not None:
+            policy["default"] = default
+        for tier in ("allow", "ask", "deny"):
+            # Not via _EnvOverrideSettings: its env_ignore_empty would drop an empty list,
+            # which deliberately clears the YAML list.
+            env = os.getenv(f"CS_MCP_{env_prefix}_{tier.upper()}")
+            if env is not None:
+                policy[tier] = (
+                    parse_env_rules(env)
+                    if field_name == "command_policy"
+                    else _parse_write_env_names(env)
+                )
+        policies[field_name] = policy
+    return {**values, **overrides, **policies}
 
 
 def load_settings_from_file(config_path: str | Path) -> Settings:

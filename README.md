@@ -11,8 +11,28 @@ Version 0.2 of the official Cobalt Strike MCP
 | cs_execute_command | Execute one command on a beacon and return a submission receipt |
 | cs_list_command_executions | List past command executions, or get one by ID |
 | cs_read_command_output | Read the output of one command execution as plain text |
+| cs_list_beacon_task_details | List one beacon's tasks with their full structured output and errors |
+| cs_publish_task_log | Publish a log entry to an existing task's transcript |
+| cs_publish_task_error | Publish an error entry to a task's transcript, which can mark the task failed |
 | cs_list_artifacts | List artifacts stored on the team server for beacons to use |
 | cs_upload_artifact | Get a one-time link that stores a file as a new artifact |
+| cs_list_payload_store | List payload-store items available as `@payload:name` references |
+| cs_upload_payload_store | Get a one-time link that stores a file as a new payload-store item |
+| cs_get_payload_store_metadata | Read a payload-store item's entry and build metadata |
+| cs_list_listeners | List listeners, or get one by name |
+| cs_create_listener | Create a Cobalt Strike listener by type |
+| cs_update_listener | Replace an existing listener |
+| cs_delete_listener | Delete a listener |
+| cs_generate_stager_payload | Generate a stager payload and save it in the payload store |
+| cs_generate_stageless_payload | Generate a stageless payload and save it in the payload store |
+| cs_fetch_payload | Get a one-time link to download a generated payload or payload-store item |
+| cs_list_keystrokes | List or look up captured keystroke sessions |
+| cs_delete_keystroke | Delete a captured keystroke session |
+| cs_delete_beacon | Remove a beacon from the team server model |
+| cs_delete_credential | Delete a stored credential |
+| cs_delete_download | Delete a completed download |
+| cs_delete_screenshot | Delete a screenshot |
+| cs_reset_data | Reset the team server data model (requires `confirm="RESET"`) |
 | cs_list_credentials | List stored credentials, or get one credential by ID |
 | cs_add_credential | Add one credential to the team server's store |
 | cs_list_downloads | List files downloaded from beacons, with transfers in progress |
@@ -58,7 +78,19 @@ cp config.example.yml config.yml
 | `commands.allow` | `CS_MCP_COMMANDS_ALLOW` | [] |
 | `commands.ask` | `CS_MCP_COMMANDS_ASK` | [] |
 | `commands.deny` | `CS_MCP_COMMANDS_DENY` | [] |
+| `writes.default` | `CS_MCP_WRITES_DEFAULT` | `ask` |
+| `writes.allow` | `CS_MCP_WRITES_ALLOW` | [] |
+| `writes.ask` | `CS_MCP_WRITES_ASK` | [] |
+| `writes.deny` | `CS_MCP_WRITES_DENY` | [] |
 | `artifacts.directory` | `CS_MCP_ARTIFACTS_DIRECTORY` | `../server/rest-server/restapi/artifacts` |
+
+`commands` rules govern `cs_execute_command` and also support `group:<glob>` rules against
+command help groups. `writes` rules govern every other tool that changes team-server state,
+including upload-link creation, listener and payload changes, deletions, resets, and
+task-transcript publication, and accept tool-name globs. In both sections `deny` takes
+priority over `ask` and `allow`. Each write prompt names the operation and its non-secret
+targets, while credential values, notes, and listener configs are never shown. Approvals
+are single-use and bound to the exact arguments.
 
 3. Start the MCP server
 

@@ -45,6 +45,16 @@ commands:
     - group:postexdll
     - exit
 
+writes:
+  default: allow
+  allow:
+    - cs_upload_*
+    - cs_generate_stager_payload
+  ask:
+    - cs_delete_*
+  deny:
+    - cs_reset_data
+
 artifacts:
   directory: /opt/cobaltstrike/rest-server/restapi/artifacts
 """
@@ -86,8 +96,14 @@ def test_load_settings_from_file_full_yaml_loads_every_section(tmp_path: Path) -
             ask=(CommandRule("execute-assembly"),),
             deny=(CommandRule("postexdll", group=True), CommandRule("exit")),
         ),
+        write_policy=CommandPolicy(
+            default="allow",
+            allow=(CommandRule("cs_upload_*"), CommandRule("cs_generate_stager_payload")),
+            ask=(CommandRule("cs_delete_*"),),
+            deny=(CommandRule("cs_reset_data"),),
+        ),
         session_idle_timeout_seconds=600.0,
-        artifacts_directory=Path("/opt/cobaltstrike/rest-server/restapi/artifacts"),
+        artifacts_directory=Path.cwd() / Path("/opt/cobaltstrike/rest-server/restapi/artifacts"),
     )
 
 
@@ -103,6 +119,9 @@ def test_load_settings_from_file_env_overrides_replace_file_values(
     monkeypatch.setenv("CS_MCP_OUTPUT_WAIT_SECONDS", "0")
     monkeypatch.setenv("CS_MCP_COMMANDS_DEFAULT", "ask")
     monkeypatch.setenv("CS_MCP_COMMANDS_ALLOW", "shell, group:bof")
+    monkeypatch.setenv("CS_MCP_WRITES_DEFAULT", "deny")
+    monkeypatch.setenv("CS_MCP_WRITES_ALLOW", "cs_publish_task_*, cs_upload_*")
+    monkeypatch.setenv("CS_MCP_WRITES_DENY", "")
     monkeypatch.setenv("CS_MCP_MAX_UPLOAD_BYTES", "3000000")
     monkeypatch.setenv("CS_MCP_ARTIFACTS_DIRECTORY", "/srv/cs/artifacts")
     # An empty value clears the file's list.
@@ -122,8 +141,14 @@ def test_load_settings_from_file_env_overrides_replace_file_values(
         ask=(CommandRule("execute-assembly"),),
         deny=(),
     )
+    assert settings.write_policy == CommandPolicy(
+        default="deny",
+        allow=(CommandRule("cs_publish_task_*"), CommandRule("cs_upload_*")),
+        ask=(CommandRule("cs_delete_*"),),
+        deny=(),
+    )
     assert settings.max_upload_bytes == 3_000_000
-    assert settings.artifacts_directory == Path("/srv/cs/artifacts")
+    assert settings.artifacts_directory == Path.cwd() / Path("/srv/cs/artifacts")
     assert settings.request_timeout_seconds == 12.5, "a value the environment leaves alone stays"
 
 
@@ -160,6 +185,7 @@ def test_load_settings_without_file_uses_documented_defaults() -> None:
     assert settings.max_response_chars == 40_000
     assert settings.output_wait_seconds == 30.0
     assert settings.command_policy == CommandPolicy(default="ask")
+    assert settings.write_policy == CommandPolicy(default="ask")
     assert settings.max_upload_bytes == 4_000_000
     assert settings.artifacts_directory == Path.cwd() / "../server/rest-server/restapi/artifacts", (
         "relative to the start cwd"

@@ -42,6 +42,9 @@ _IDENTIFIER_LIST_TOOLS = {
     "credential_id": "cs_list_credentials",
     "download_id": "cs_list_downloads",
     "screenshot_id": "cs_list_screenshots",
+    "listener_name": "cs_list_listeners",
+    "keystroke_id": "cs_list_keystrokes",
+    "payload_name": "cs_list_payload_store",
     "beacon_id": "cs_list_beacons",
 }
 _CONTEXT_VALUE_CHARS = 200
