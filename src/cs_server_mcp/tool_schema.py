@@ -59,9 +59,13 @@ def _list_limit(resource: str) -> Any:
 BeaconListLimit = _list_limit("beacons")
 CommandListLimit = _list_limit("commands")
 ExecutionListLimit = _list_limit("command_executions")
+TaskDetailListLimit = _list_limit("task_details")
 ArtifactListLimit = _list_limit("artifacts")
+ListenerListLimit = _list_limit("listeners")
 CredentialListLimit = _list_limit("credentials")
 DownloadListLimit = _list_limit("downloads")
+KeystrokeListLimit = _list_limit("keystrokes")
+PayloadStoreListLimit = _list_limit("payload_store")
 ScreenshotListLimit = _list_limit("screenshots")
 
 ExecutionOrderField = Literal[
@@ -95,6 +99,36 @@ ArtifactSearch = _search_regex(agent_text.ARTIFACT_SEARCH_FIELDS, suffix="")
 CredentialSearch = _search_regex(agent_text.CREDENTIAL_SEARCH_FIELDS)
 DownloadSearch = _search_regex(agent_text.DOWNLOAD_SEARCH_FIELDS)
 ScreenshotSearch = _search_regex(agent_text.SCREENSHOT_SEARCH_FIELDS)
+KeystrokeSearch = _search_regex(agent_text.KEYSTROKE_SEARCH_FIELDS)
+PayloadStoreSearch = _search_regex(agent_text.PAYLOAD_STORE_SEARCH_FIELDS, suffix="")
+
+ListenerType = Literal[
+    "http",
+    "https",
+    "dns",
+    "smb",
+    "tcp",
+    "externalC2",
+    "foreignHttp",
+    "foreignHttps",
+    "userDefinedC2",
+]
+PayloadArchitecture = Literal["x86", "x64"]
+StagerOutput = Literal[
+    "C",
+    "C#",
+    "COM Scriptlet",
+    "Java",
+    "Perl",
+    "PowerShell",
+    "PowerShell Command",
+    "Python",
+    "Raw",
+    "Ruby",
+    "VBA",
+    "Veil",
+]
+StagelessOutput = Literal["C", "C#", "CSRL", "Java", "Perl", "Python", "Raw", "Ruby", "VBA"]
 
 
 class ClosedTool(Tool):

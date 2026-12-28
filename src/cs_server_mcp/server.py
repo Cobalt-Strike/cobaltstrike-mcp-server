@@ -1,15 +1,16 @@
-"""Stateful Streamable HTTP MCP server with fourteen Cobalt Strike tools."""
+"""Stateful Streamable HTTP MCP server exposing the Cobalt Strike REST API as tools."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from sys import float_info
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 import uvicorn
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
@@ -18,7 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.tools.base import Tool
 from mcp.server.request_state import RequestStateSecurity
 from mcp.types import InputRequiredResult, ToolAnnotations
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, ValidationError
 from pydantic_core import to_json
 from starlette.background import BackgroundTask
 from starlette.requests import Request
@@ -36,6 +37,7 @@ from cs_server_mcp.artifact_upload import (
     UploadSlot,
     UploadSlots,
     artifact_upload_name,
+    payload_store_name,
     read_upload_body,
     store_artifact,
 )
@@ -46,11 +48,13 @@ from cs_server_mcp.command_lifecycle import (
     GLOBAL_CATALOG_BEACON_ID,
     build_receipt,
     enrich_execution_diagnostics,
+    execution_status,
     get_task,
     list_commands,
     observe_execution,
     present_command_catalog,
     present_execution_list,
+    present_task_detail,
     read_new_task,
     reread_untouched_task,
     select_command,
@@ -63,9 +67,13 @@ from cs_server_mcp.command_policy import (
     ApprovalRequester,
     CommandPolicy,
     CommandPolicyError,
+    OperationPolicyError,
     approval_failure,
     build_approval_summary,
+    build_operation_approval_summary,
     evaluate_command_policy,
+    operation_approval_failure,
+    operation_policy_refusal,
     policy_refusal,
 )
 from cs_server_mcp.config import (
@@ -96,15 +104,28 @@ from cs_server_mcp.output_contracts import (
     CommandCatalog,
     CredentialReceipt,
     Credentials,
+    DeleteReceipt,
     Downloads,
     DownloadTransfer,
     ExecutionHistory,
     ExecutionReceipt,
+    Keystrokes,
+    ListenerRecord,
+    Listeners,
+    PayloadGenerationReceipt,
+    PayloadStoreListPage,
+    PayloadStoreMetadataRecord,
+    PayloadStoreUploadLink,
+    PayloadTransfer,
+    ResetReceipt,
     Screenshots,
     ScreenshotTransfer,
+    TaskDetailListPage,
+    TaskOutputReceipt,
 )
 from cs_server_mcp.resource_views import (
     ARTIFACT_REFERENCE_PREFIX,
+    PAYLOAD_STORE_REFERENCE_PREFIX,
     identifier,
     identifier_sort_key,
     isoformat,
@@ -116,6 +137,10 @@ from cs_server_mcp.resource_views import (
     present_beacon_list,
     present_credential,
     present_download,
+    present_keystroke,
+    present_payload_generation,
+    present_payload_store_metadata,
+    present_payload_store_reference,
     present_screenshot,
     regex_filter,
     sort_newest_first,
@@ -134,6 +159,7 @@ from cs_server_mcp.tool_errors import (
     http_status_code,
     reports_expected_errors,
     upstream_error_result,
+    upstream_failure_message,
 )
 from cs_server_mcp.tool_schema import (
     ArtifactListLimit,
@@ -149,9 +175,19 @@ from cs_server_mcp.tool_schema import (
     ExecutionOrderField,
     ExecutionSearch,
     ExecutionStatus,
+    KeystrokeListLimit,
+    KeystrokeSearch,
+    ListenerListLimit,
+    ListenerType,
     Offset,
+    PayloadArchitecture,
+    PayloadStoreListLimit,
+    PayloadStoreSearch,
     ScreenshotListLimit,
     ScreenshotSearch,
+    StagelessOutput,
+    StagerOutput,
+    TaskDetailListLimit,
     TeamServerSection,
     closed_tool,
 )
@@ -181,6 +217,37 @@ def _team_server_text(values: Mapping[str, str]) -> str:
         if value and name in _TEAM_SERVER_BLOCKS
     )
     return "\n\n".join(parts)
+
+
+def _request_validation_error(exc: ValidationError) -> InvalidArgument:
+    errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    problems = []
+    for error in errors:
+        field = ".".join(str(part) for part in error["loc"])
+        problems.append(f"{field}: {error['msg']}" if field else error["msg"])
+    return InvalidArgument(agent_text.REQUEST_MODEL_REJECTED.format(problems="; ".join(problems)))
+
+
+_DELETE_NEXT_STEPS: Mapping[str, str] = {
+    "beacon": agent_text.DELETE_BEACON_NEXT_STEP,
+    "credential": agent_text.DELETE_CREDENTIAL_NEXT_STEP,
+    "download": agent_text.DELETE_DOWNLOAD_NEXT_STEP,
+    "keystroke": agent_text.DELETE_KEYSTROKE_NEXT_STEP,
+    "listener": agent_text.DELETE_LISTENER_NEXT_STEP,
+    "screenshot": agent_text.DELETE_SCREENSHOT_NEXT_STEP,
+}
+
+
+def _deleted(resource_type: str, resource_id: str) -> DeleteReceipt:
+    return cast(
+        DeleteReceipt,
+        {
+            "delete_outcome": "deleted",
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "next_step": _DELETE_NEXT_STEPS[resource_type],
+        },
+    )
 
 
 async def _execute_command_for_model(
@@ -355,6 +422,39 @@ async def _collect_approval(
     return None
 
 
+def _operation_details(**arguments: Any) -> str:
+    return ", ".join(f"{name}={value!r}" for name, value in arguments.items() if value is not None)
+
+
+def _operation_approval_binding(tool_name: str, arguments: Mapping[str, Any]) -> str:
+    return json.dumps(
+        {"operation": tool_name, "arguments": dict(arguments)},
+        sort_keys=True,
+        default=str,
+    )
+
+
+async def _collect_operation_approval(
+    request_approval: ApprovalRequester,
+    *,
+    summary: str,
+    binding: str,
+    rule: str | None,
+) -> InputRequiredResult | None:
+    """The write-tool counterpart of ``_collect_approval`` with operation-specific text."""
+    try:
+        outcome = await request_approval(summary, binding)
+    except ApprovalRequired as exc:
+        return exc.result
+    except ApprovalFailed as exc:
+        raise OperationPolicyError(
+            "approval_failed", exc.message, rule=rule, next_step=exc.next_step
+        ) from exc
+    if outcome != "approved":
+        raise operation_approval_failure(outcome, rule=rule)
+    return None
+
+
 async def _submit_command(
     call_cs: ClientCall,
     *,
@@ -398,6 +498,17 @@ TRANSFER_TOOL_ANNOTATIONS = ToolAnnotations(
 )
 TRANSFER_TOOL_META = {"cs": {"impact": "stage_transfer", "sensitivity": "content"}}
 UPLOAD_TOOL_META = {"cs": {"impact": "store_on_server", "sensitivity": "content"}}
+APPEND_TOOL_ANNOTATIONS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=True,
+)
+TASK_TRANSCRIPT_TOOL_META = {"cs": {"impact": "publish_task_output", "sensitivity": "content"}}
+LISTENER_TOOL_META = {"cs": {"impact": "manage_listener", "sensitivity": "content"}}
+PAYLOAD_TOOL_META = {"cs": {"impact": "generate_payload", "sensitivity": "content"}}
+DELETE_TOOL_META = {"cs": {"impact": "delete_on_server", "sensitivity": "content"}}
+RESET_TOOL_META = {"cs": {"impact": "reset_data", "sensitivity": "content"}}
 # Stated as five minutes in the fetch and upload tool descriptions.
 TRANSFER_LINK_TTL_SECONDS = 300.0
 CLIENT_VERIFICATION_ATTEMPTS = 3
@@ -573,6 +684,38 @@ def _add_http_routes(
                 declared_length=int(length) if length and length.isdigit() else None,
                 max_bytes=settings.max_upload_bytes,
             )
+            if slot.kind == "payload_store":
+                metadata = slot.payload_store_metadata or {}
+                try:
+                    response = await cs_client.upload_payload_store_item(
+                        name=slot.name,
+                        payload_type=metadata["payload_type"],
+                        artifact_type=metadata["artifact_type"],
+                        architecture=metadata["architecture"],
+                        payload_base64=base64.b64encode(content).decode("ascii"),
+                        listener_name=metadata.get("listener_name"),
+                        shellcode_id=metadata.get("shellcode_id"),
+                        hidden=bool(metadata.get("hidden", False)),
+                    )
+                except UPSTREAM_ERRORS as exc:
+                    status = http_status_code(exc)
+                    return _upload_answer(
+                        status if status is not None and 400 <= status < 500 else 502,
+                        {
+                            "detail": upstream_failure_message(exc),
+                            "next_step": agent_text.PAYLOAD_STORE_UPLOAD_FAILED_NEXT_STEP,
+                        },
+                    )
+                return _upload_answer(
+                    201,
+                    {
+                        "payload_name": slot.name,
+                        "payload_reference": (f"{PAYLOAD_STORE_REFERENCE_PREFIX}{slot.name}"),
+                        "entry": response.get("entry"),
+                        "size_bytes": len(content),
+                        "sha256": digest,
+                    },
+                )
             store_artifact(
                 settings.artifacts_directory, name=slot.name, content=content, digest=digest
             )
@@ -659,6 +802,26 @@ def create_server(
         return register
 
     policy = resolved_settings.command_policy
+    write_policy = resolved_settings.write_policy
+
+    async def require_write_approval(
+        ctx: Context,
+        *,
+        tool_name: str,
+        details: str,
+        arguments: Mapping[str, Any],
+    ) -> InputRequiredResult | None:
+        decision = evaluate_command_policy(write_policy, command_name=tool_name, groups=[])
+        if decision.outcome == "deny":
+            raise operation_policy_refusal(tool_name, rule=decision.rule)
+        if decision.outcome == "allow":
+            return None
+        return await _collect_operation_approval(
+            build_approval_requester(ctx, requests=approval_requests),
+            summary=build_operation_approval_summary(tool_name=tool_name, details=details),
+            binding=_operation_approval_binding(tool_name, arguments),
+            rule=decision.rule,
+        )
 
     async def call_cs(method_name: str, *args: Any, **kwargs: Any) -> Any:
         return to_plain_data(await getattr(cs_client, method_name)(*args, **kwargs))
@@ -688,6 +851,7 @@ def create_server(
         list_tool: str,
         fallback: str | None = None,
         label: str | None = None,
+        id_field: str | None = None,
     ) -> dict[str, Any]:
         try:
             stream = await getattr(cs_client, open_method)(resource_id)
@@ -711,7 +875,7 @@ def create_server(
 
         staged = await file_staging.stage(stream, name_for=file_name)
         transfer = {
-            f"{resource}_id": resource_id,
+            id_field or f"{resource}_id": resource_id,
             **one_time_link(ctx, staged),
             "size_bytes": staged.size_bytes,
             "sha256": staged.sha256,
@@ -921,6 +1085,101 @@ def create_server(
         )
 
     @tool(
+        title=agent_text.LIST_BEACON_TASK_DETAILS_TITLE,
+        description=agent_text.LIST_BEACON_TASK_DETAILS,
+        annotations=READ_TOOL_ANNOTATIONS,
+        meta=READ_CONTENT_TOOL_META,
+    )
+    async def cs_list_beacon_task_details(
+        beacon_id: Annotated[str, Field(description=agent_text.LIST_BEACON_TASK_DETAILS_BEACON_ID)],
+        status: Annotated[
+            ExecutionStatus | None,
+            Field(description=agent_text.LIST_BEACON_TASK_DETAILS_STATUS),
+        ] = None,
+        limit: TaskDetailListLimit = None,
+        offset: Offset = None,
+    ) -> TaskDetailListPage:
+        await call_cs("get_beacon", beacon_id)
+        tasks = await call_cs("list_beacon_task_details", beacon_id)
+        rows = [
+            present_task_detail(task) for task in tasks if execution_status(task) != "not_found"
+        ]
+        if status is not None:
+            rows = [row for row in rows if row["execution_status"] == status]
+        sort_newest_first(rows, timestamp_field="submitted_at", id_field="command_execution_id")
+        return cast(TaskDetailListPage, page(rows, "task_details", limit, offset))
+
+    @tool(
+        title=agent_text.PUBLISH_TASK_LOG_TITLE,
+        description=agent_text.PUBLISH_TASK_LOG,
+        annotations=APPEND_TOOL_ANNOTATIONS,
+        meta=TASK_TRANSCRIPT_TOOL_META,
+    )
+    async def cs_publish_task_log(
+        ctx: Context,
+        task_id: Annotated[str, Field(description=agent_text.PUBLISH_TASK_LOG_TASK_ID)],
+        message: Annotated[
+            str,
+            Field(min_length=1, description=agent_text.PUBLISH_TASK_LOG_MESSAGE),
+        ],
+    ) -> TaskOutputReceipt | InputRequiredResult:
+        task = await get_task(call_cs, task_id)
+        canonical_task_id = identifier(task, "taskId")
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_publish_task_log",
+            details=_operation_details(task_id=canonical_task_id, message=message),
+            arguments={"task_id": canonical_task_id, "message": message},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("publish_task_log", canonical_task_id, message)
+        return cast(
+            TaskOutputReceipt,
+            {
+                "publish_outcome": "published",
+                "task_id": canonical_task_id,
+                "output_kind": "log",
+                "next_step": agent_text.TASK_LOG_PUBLISHED_NEXT_STEP,
+            },
+        )
+
+    @tool(
+        title=agent_text.PUBLISH_TASK_ERROR_TITLE,
+        description=agent_text.PUBLISH_TASK_ERROR,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=TASK_TRANSCRIPT_TOOL_META,
+    )
+    async def cs_publish_task_error(
+        ctx: Context,
+        task_id: Annotated[str, Field(description=agent_text.PUBLISH_TASK_ERROR_TASK_ID)],
+        message: Annotated[
+            str,
+            Field(min_length=1, description=agent_text.PUBLISH_TASK_ERROR_MESSAGE),
+        ],
+    ) -> TaskOutputReceipt | InputRequiredResult:
+        task = await get_task(call_cs, task_id)
+        canonical_task_id = identifier(task, "taskId")
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_publish_task_error",
+            details=_operation_details(task_id=canonical_task_id, message=message),
+            arguments={"task_id": canonical_task_id, "message": message},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("publish_task_error", canonical_task_id, message)
+        return cast(
+            TaskOutputReceipt,
+            {
+                "publish_outcome": "published",
+                "task_id": canonical_task_id,
+                "output_kind": "error",
+                "next_step": agent_text.TASK_ERROR_PUBLISHED_NEXT_STEP,
+            },
+        )
+
+    @tool(
         title=agent_text.LIST_ARTIFACTS_TITLE,
         description=agent_text.LIST_ARTIFACTS,
         annotations=READ_TOOL_ANNOTATIONS,
@@ -957,7 +1216,15 @@ def create_server(
             str,
             Field(description=agent_text.UPLOAD_ARTIFACT_ARTIFACT_NAME),
         ],
-    ) -> ArtifactUploadLink:
+    ) -> ArtifactUploadLink | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_upload_artifact",
+            details=_operation_details(artifact_name=artifact_name),
+            arguments={"artifact_name": artifact_name},
+        )
+        if pending is not None:
+            return pending
         slot = pending_uploads.open(name=artifact_upload_name(artifact_name))
         return cast(
             ArtifactUploadLink,
@@ -995,6 +1262,7 @@ def create_server(
         error_fields={"store_outcome": "not_submitted"},
     )
     async def cs_add_credential(
+        ctx: Context,
         username: Annotated[
             str, Field(min_length=1, description=agent_text.ADD_CREDENTIAL_USERNAME)
         ],
@@ -1006,7 +1274,29 @@ def create_server(
         host: Annotated[str | None, Field(description=agent_text.ADD_CREDENTIAL_HOST)] = None,
         source: Annotated[str | None, Field(description=agent_text.ADD_CREDENTIAL_SOURCE)] = None,
         note: Annotated[str | None, Field(description=agent_text.ADD_CREDENTIAL_NOTE)] = None,
-    ) -> CredentialReceipt:
+    ) -> CredentialReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_add_credential",
+            details=_operation_details(
+                username=username,
+                realm=realm,
+                secret_type=secret_type,
+                host=host,
+                source=source,
+            ),
+            arguments={
+                "username": username,
+                "secret": secret,
+                "realm": realm,
+                "secret_type": secret_type,
+                "host": host,
+                "source": source,
+                "note": note,
+            },
+        )
+        if pending is not None:
+            return pending
         try:
             await call_cs(
                 "add_credential",
@@ -1186,6 +1476,546 @@ def create_server(
         )
         origin = ("beacon_id", "created_at")
         return cast(ScreenshotTransfer, {**staged, **{key: screenshot[key] for key in origin}})
+
+    @tool(
+        title=agent_text.LIST_LISTENERS_TITLE,
+        description=agent_text.LIST_LISTENERS,
+        annotations=READ_TOOL_ANNOTATIONS,
+        meta=READ_TOOL_META,
+    )
+    async def cs_list_listeners(
+        listener_name: Annotated[
+            str | None, Field(description=agent_text.LISTENER_FETCH_NAME)
+        ] = None,
+        limit: ListenerListLimit = None,
+        offset: Offset = None,
+    ) -> Listeners:
+        if listener_name is not None:
+            return cast(Listeners, await call_cs("get_listener", listener_name))
+        rows = await call_cs("list_listeners")
+        rows.sort(key=lambda row: str(row.get("name", "")).lower())
+        return cast(Listeners, page(rows, "listeners", limit, offset))
+
+    @tool(
+        title=agent_text.CREATE_LISTENER_TITLE,
+        description=agent_text.CREATE_LISTENER,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=LISTENER_TOOL_META,
+    )
+    async def cs_create_listener(
+        ctx: Context,
+        listener_type: Annotated[ListenerType, Field(description=agent_text.LISTENER_TYPE)],
+        config: Annotated[dict[str, Any], Field(description=agent_text.LISTENER_CONFIG)],
+    ) -> ListenerRecord | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_create_listener",
+            details=_operation_details(listener_type=listener_type, name=config.get("name")),
+            arguments={"listener_type": listener_type, "config": config},
+        )
+        if pending is not None:
+            return pending
+        try:
+            row = await call_cs("create_listener", listener_type, config)
+        except ValidationError as exc:
+            raise _request_validation_error(exc) from None
+        return cast(ListenerRecord, row)
+
+    @tool(
+        title=agent_text.UPDATE_LISTENER_TITLE,
+        description=agent_text.UPDATE_LISTENER,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=LISTENER_TOOL_META,
+    )
+    async def cs_update_listener(
+        ctx: Context,
+        listener_name: Annotated[str, Field(description=agent_text.LISTENER_NAME)],
+        listener_type: Annotated[ListenerType, Field(description=agent_text.LISTENER_TYPE)],
+        config: Annotated[dict[str, Any], Field(description=agent_text.LISTENER_CONFIG)],
+    ) -> ListenerRecord | InputRequiredResult:
+        if config.get("name") not in (None, listener_name):
+            raise InvalidArgument(agent_text.LISTENER_CONFIG_NAME_MISMATCH)
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_update_listener",
+            details=_operation_details(listener_name=listener_name, listener_type=listener_type),
+            arguments={
+                "listener_name": listener_name,
+                "listener_type": listener_type,
+                "config": config,
+            },
+        )
+        if pending is not None:
+            return pending
+        try:
+            row = await call_cs("update_listener", listener_name, listener_type, config)
+        except ValidationError as exc:
+            raise _request_validation_error(exc) from None
+        return cast(ListenerRecord, row)
+
+    @tool(
+        title=agent_text.DELETE_LISTENER_TITLE,
+        description=agent_text.DELETE_LISTENER,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=DELETE_TOOL_META,
+    )
+    async def cs_delete_listener(
+        ctx: Context,
+        listener_name: Annotated[str, Field(description=agent_text.LISTENER_NAME)],
+    ) -> DeleteReceipt | InputRequiredResult:
+        await call_cs("get_listener", listener_name)
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_delete_listener",
+            details=_operation_details(listener_name=listener_name),
+            arguments={"listener_name": listener_name},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("delete_listener", listener_name)
+        return _deleted("listener", listener_name)
+
+    @tool(
+        title=agent_text.GENERATE_STAGER_PAYLOAD_TITLE,
+        description=agent_text.GENERATE_STAGER_PAYLOAD,
+        annotations=TRANSFER_TOOL_ANNOTATIONS,
+        meta=PAYLOAD_TOOL_META,
+    )
+    async def cs_generate_stager_payload(
+        ctx: Context,
+        listener_name: Annotated[
+            str, Field(min_length=1, description=agent_text.PAYLOAD_LISTENER_NAME)
+        ],
+        architecture: Annotated[
+            PayloadArchitecture, Field(description=agent_text.PAYLOAD_ARCHITECTURE)
+        ],
+        output: Annotated[StagerOutput, Field(description=agent_text.STAGER_OUTPUT)],
+        payload_file_name: Annotated[
+            str | None, Field(description=agent_text.PAYLOAD_FILE_NAME)
+        ] = None,
+        hidden: Annotated[bool, Field(description=agent_text.PAYLOAD_HIDDEN)] = False,
+    ) -> PayloadGenerationReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_generate_stager_payload",
+            details=_operation_details(
+                listener_name=listener_name,
+                architecture=architecture,
+                output=output,
+                payload_file_name=payload_file_name,
+                hidden=hidden,
+            ),
+            arguments={
+                "listener_name": listener_name,
+                "architecture": architecture,
+                "output": output,
+                "payload_file_name": payload_file_name,
+                "hidden": hidden,
+            },
+        )
+        if pending is not None:
+            return pending
+        try:
+            row = await call_cs(
+                "generate_stager_payload",
+                listener_name=listener_name,
+                architecture=architecture,
+                output=output,
+                payload_file_name=payload_file_name,
+                hidden=hidden,
+            )
+        except ValidationError as exc:
+            raise _request_validation_error(exc) from None
+        return cast(PayloadGenerationReceipt, present_payload_generation(row))
+
+    @tool(
+        title=agent_text.GENERATE_STAGELESS_PAYLOAD_TITLE,
+        description=agent_text.GENERATE_STAGELESS_PAYLOAD,
+        annotations=TRANSFER_TOOL_ANNOTATIONS,
+        meta=PAYLOAD_TOOL_META,
+    )
+    async def cs_generate_stageless_payload(
+        ctx: Context,
+        listener_name: Annotated[
+            str, Field(min_length=1, description=agent_text.PAYLOAD_LISTENER_NAME)
+        ],
+        architecture: Annotated[
+            PayloadArchitecture, Field(description=agent_text.PAYLOAD_ARCHITECTURE)
+        ],
+        output: Annotated[StagelessOutput, Field(description=agent_text.STAGELESS_OUTPUT)],
+        exit_function: Annotated[
+            Literal["Process", "Thread"], Field(description=agent_text.PAYLOAD_EXIT_FUNCTION)
+        ] = "Process",
+        system_call_method: Annotated[
+            Literal["None", "Direct", "Indirect"],
+            Field(description=agent_text.PAYLOAD_SYSCALL_METHOD),
+        ] = "None",
+        use_listener_guard_rails: Annotated[
+            bool, Field(description=agent_text.PAYLOAD_USE_LISTENER_GUARD_RAILS)
+        ] = True,
+        guard_rails: Annotated[
+            dict[str, str] | None, Field(description=agent_text.PAYLOAD_GUARD_RAILS)
+        ] = None,
+        http_library: Annotated[
+            Literal["wininet", "winhttp"] | None,
+            Field(description=agent_text.PAYLOAD_HTTP_LIBRARY),
+        ] = None,
+        dns_comm_mode: Annotated[
+            Literal["dns", "dns-over-https"] | None,
+            Field(description=agent_text.PAYLOAD_DNS_COMM_MODE),
+        ] = None,
+        payload_file_name: Annotated[
+            str | None, Field(description=agent_text.PAYLOAD_FILE_NAME)
+        ] = None,
+        hidden: Annotated[bool, Field(description=agent_text.PAYLOAD_HIDDEN)] = False,
+        sleep_mask_cna: Annotated[
+            str | None, Field(description=agent_text.PAYLOAD_SLEEP_MASK_CNA)
+        ] = None,
+        udrl_cna: Annotated[str | None, Field(description=agent_text.PAYLOAD_UDRL_CNA)] = None,
+        options: Annotated[
+            dict[str, str] | None, Field(description=agent_text.PAYLOAD_OPTIONS)
+        ] = None,
+        malleable_override: Annotated[
+            str | None, Field(description=agent_text.PAYLOAD_MALLEABLE_OVERRIDE)
+        ] = None,
+        files: Annotated[dict[str, str] | None, Field(description=agent_text.PAYLOAD_FILES)] = None,
+    ) -> PayloadGenerationReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_generate_stageless_payload",
+            details=_operation_details(
+                listener_name=listener_name,
+                architecture=architecture,
+                output=output,
+                payload_file_name=payload_file_name,
+                hidden=hidden,
+            ),
+            arguments={
+                "listener_name": listener_name,
+                "architecture": architecture,
+                "output": output,
+                "exit_function": exit_function,
+                "system_call_method": system_call_method,
+                "use_listener_guard_rails": use_listener_guard_rails,
+                "guard_rails": guard_rails,
+                "http_library": http_library,
+                "dns_comm_mode": dns_comm_mode,
+                "payload_file_name": payload_file_name,
+                "hidden": hidden,
+                "sleep_mask_cna": sleep_mask_cna,
+                "udrl_cna": udrl_cna,
+                "options": options,
+                "malleable_override": malleable_override,
+                "files": files,
+            },
+        )
+        if pending is not None:
+            return pending
+        try:
+            row = await call_cs(
+                "generate_stageless_payload",
+                listener_name=listener_name,
+                architecture=architecture,
+                output=output,
+                exit_function=exit_function,
+                system_call_method=system_call_method,
+                use_listener_guard_rails=use_listener_guard_rails,
+                guard_rails=guard_rails,
+                http_library=http_library,
+                dns_comm_mode=dns_comm_mode,
+                payload_file_name=payload_file_name,
+                hidden=hidden,
+                sleep_mask_cna=sleep_mask_cna,
+                udrl_cna=udrl_cna,
+                options=options,
+                malleable_override=malleable_override,
+                files=files,
+            )
+        except ValidationError as exc:
+            raise _request_validation_error(exc) from None
+        return cast(PayloadGenerationReceipt, present_payload_generation(row))
+
+    @tool(
+        title=agent_text.FETCH_PAYLOAD_TITLE,
+        description=agent_text.FETCH_PAYLOAD,
+        annotations=TRANSFER_TOOL_ANNOTATIONS,
+        meta=TRANSFER_TOOL_META,
+    )
+    async def cs_fetch_payload(
+        ctx: Context,
+        payload_file_name: Annotated[str, Field(description=agent_text.PAYLOAD_FETCH_NAME)],
+    ) -> PayloadTransfer:
+        if (
+            not payload_file_name.strip()
+            or payload_file_name in {".", ".."}
+            or "/" in payload_file_name
+            or "\\" in payload_file_name
+            or "\x00" in payload_file_name
+        ):
+            raise InvalidArgument(agent_text.PAYLOAD_FILE_NAME_INVALID)
+        staged = await stage_transfer(
+            ctx,
+            "open_payload_file",
+            payload_file_name,
+            resource="payload",
+            list_tool="cs_list_payload_store",
+            fallback=payload_file_name,
+            id_field="payload_file_name",
+        )
+        return cast(PayloadTransfer, staged)
+
+    @tool(
+        title=agent_text.LIST_PAYLOAD_STORE_TITLE,
+        description=agent_text.LIST_PAYLOAD_STORE,
+        annotations=READ_TOOL_ANNOTATIONS,
+        meta=READ_TOOL_META,
+    )
+    async def cs_list_payload_store(
+        search_regex: PayloadStoreSearch = None,
+        limit: PayloadStoreListLimit = None,
+        offset: Offset = None,
+    ) -> PayloadStoreListPage:
+        rows = [
+            present_payload_store_reference(row)
+            for row in await call_cs("list_artifacts")
+            if isinstance(row.get("symbolicReference"), str)
+            and row["symbolicReference"].startswith(PAYLOAD_STORE_REFERENCE_PREFIX)
+        ]
+        rows = regex_filter(rows, search_regex, agent_text.PAYLOAD_STORE_SEARCH_FIELDS)
+        rows.sort(key=lambda row: row["payload_name"].lower())
+        return cast(PayloadStoreListPage, page(rows, "payload_store", limit, offset))
+
+    @tool(
+        title=agent_text.UPLOAD_PAYLOAD_STORE_TITLE,
+        description=agent_text.UPLOAD_PAYLOAD_STORE,
+        annotations=TRANSFER_TOOL_ANNOTATIONS,
+        meta=UPLOAD_TOOL_META,
+    )
+    async def cs_upload_payload_store(
+        ctx: Context,
+        payload_name: Annotated[str, Field(description=agent_text.PAYLOAD_STORE_NAME)],
+        payload_type: Annotated[
+            str, Field(min_length=1, description=agent_text.PAYLOAD_STORE_PAYLOAD_TYPE)
+        ],
+        artifact_type: Annotated[
+            str, Field(min_length=1, description=agent_text.PAYLOAD_STORE_ARTIFACT_TYPE)
+        ],
+        architecture: Annotated[
+            str, Field(min_length=1, description=agent_text.PAYLOAD_STORE_ARCHITECTURE)
+        ],
+        listener_name: Annotated[
+            str | None, Field(description=agent_text.PAYLOAD_STORE_LISTENER_NAME)
+        ] = None,
+        shellcode_id: Annotated[
+            int | None, Field(ge=1, description=agent_text.PAYLOAD_STORE_SHELLCODE_ID)
+        ] = None,
+        hidden: Annotated[bool, Field(description=agent_text.PAYLOAD_STORE_HIDDEN)] = False,
+    ) -> PayloadStoreUploadLink | InputRequiredResult:
+        name = payload_store_name(payload_name)
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_upload_payload_store",
+            details=_operation_details(
+                payload_name=name,
+                payload_type=payload_type,
+                artifact_type=artifact_type,
+                architecture=architecture,
+                listener_name=listener_name,
+                shellcode_id=shellcode_id,
+                hidden=hidden,
+            ),
+            arguments={
+                "payload_name": name,
+                "payload_type": payload_type,
+                "artifact_type": artifact_type,
+                "architecture": architecture,
+                "listener_name": listener_name,
+                "shellcode_id": shellcode_id,
+                "hidden": hidden,
+            },
+        )
+        if pending is not None:
+            return pending
+        metadata = {
+            "name": name,
+            "payload_type": payload_type,
+            "artifact_type": artifact_type,
+            "architecture": architecture,
+            "listener_name": listener_name,
+            "shellcode_id": shellcode_id,
+            "hidden": hidden,
+        }
+        slot = pending_uploads.open(name=name, kind="payload_store", metadata=metadata)
+        return cast(
+            PayloadStoreUploadLink,
+            {**one_time_link(ctx, slot), "max_bytes": resolved_settings.max_upload_bytes},
+        )
+
+    @tool(
+        title=agent_text.GET_PAYLOAD_STORE_METADATA_TITLE,
+        description=agent_text.GET_PAYLOAD_STORE_METADATA,
+        annotations=READ_TOOL_ANNOTATIONS,
+        meta=READ_CONTENT_TOOL_META,
+    )
+    async def cs_get_payload_store_metadata(
+        payload_name: Annotated[str, Field(description=agent_text.PAYLOAD_STORE_GET_NAME)],
+    ) -> PayloadStoreMetadataRecord:
+        row = await call_cs("get_payload_store_metadata", payload_store_name(payload_name))
+        return cast(PayloadStoreMetadataRecord, present_payload_store_metadata(row))
+
+    @tool(
+        title=agent_text.LIST_KEYSTROKES_TITLE,
+        description=agent_text.LIST_KEYSTROKES,
+        annotations=READ_TOOL_ANNOTATIONS,
+        meta=READ_CONTENT_TOOL_META,
+    )
+    async def cs_list_keystrokes(
+        keystroke_id: Annotated[str | None, Field(description=agent_text.KEYSTROKE_ID)] = None,
+        beacon_id: Annotated[str | None, Field(description=agent_text.KEYSTROKE_BEACON_ID)] = None,
+        search_regex: KeystrokeSearch = None,
+        limit: KeystrokeListLimit = None,
+        offset: Offset = None,
+    ) -> Keystrokes:
+        rows = [present_keystroke(row) for row in await call_cs("list_keystrokes", beacon_id)]
+        if keystroke_id is not None:
+            return cast(
+                Keystrokes, lookup(rows, "keystroke_id", keystroke_id, "cs_list_keystrokes")
+            )
+        rows = regex_filter(rows, search_regex, agent_text.KEYSTROKE_SEARCH_FIELDS)
+        sort_newest_first(rows, timestamp_field="created_at", id_field="keystroke_id")
+        return cast(Keystrokes, page(rows, "keystrokes", limit, offset))
+
+    @tool(
+        title=agent_text.DELETE_KEYSTROKE_TITLE,
+        description=agent_text.DELETE_KEYSTROKE,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=DELETE_TOOL_META,
+    )
+    async def cs_delete_keystroke(
+        ctx: Context,
+        keystroke_id: Annotated[str, Field(description=agent_text.KEYSTROKE_ID)],
+    ) -> DeleteReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_delete_keystroke",
+            details=_operation_details(keystroke_id=keystroke_id),
+            arguments={"keystroke_id": keystroke_id},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("delete_keystroke", keystroke_id)
+        return _deleted("keystroke", keystroke_id)
+
+    @tool(
+        title=agent_text.DELETE_BEACON_TITLE,
+        description=agent_text.DELETE_BEACON,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=DELETE_TOOL_META,
+    )
+    async def cs_delete_beacon(
+        ctx: Context,
+        beacon_id: Annotated[str, Field(description=agent_text.DELETE_BEACON_ARG)],
+    ) -> DeleteReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_delete_beacon",
+            details=_operation_details(beacon_id=beacon_id),
+            arguments={"beacon_id": beacon_id},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("delete_beacon", beacon_id)
+        return _deleted("beacon", beacon_id)
+
+    @tool(
+        title=agent_text.DELETE_CREDENTIAL_TITLE,
+        description=agent_text.DELETE_CREDENTIAL,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=DELETE_TOOL_META,
+    )
+    async def cs_delete_credential(
+        ctx: Context,
+        credential_id: Annotated[str, Field(description=agent_text.DELETE_CREDENTIAL_ARG)],
+    ) -> DeleteReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_delete_credential",
+            details=_operation_details(credential_id=credential_id),
+            arguments={"credential_id": credential_id},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("delete_credential", credential_id)
+        return _deleted("credential", credential_id)
+
+    @tool(
+        title=agent_text.DELETE_DOWNLOAD_TITLE,
+        description=agent_text.DELETE_DOWNLOAD,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=DELETE_TOOL_META,
+    )
+    async def cs_delete_download(
+        ctx: Context,
+        download_id: Annotated[str, Field(description=agent_text.DELETE_DOWNLOAD_ARG)],
+    ) -> DeleteReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_delete_download",
+            details=_operation_details(download_id=download_id),
+            arguments={"download_id": download_id},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("delete_download", download_id)
+        return _deleted("download", download_id)
+
+    @tool(
+        title=agent_text.DELETE_SCREENSHOT_TITLE,
+        description=agent_text.DELETE_SCREENSHOT,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=DELETE_TOOL_META,
+    )
+    async def cs_delete_screenshot(
+        ctx: Context,
+        screenshot_id: Annotated[str, Field(description=agent_text.DELETE_SCREENSHOT_ARG)],
+    ) -> DeleteReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_delete_screenshot",
+            details=_operation_details(screenshot_id=screenshot_id),
+            arguments={"screenshot_id": screenshot_id},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("delete_screenshot", screenshot_id)
+        return _deleted("screenshot", screenshot_id)
+
+    @tool(
+        title=agent_text.RESET_DATA_TITLE,
+        description=agent_text.RESET_DATA,
+        annotations=WRITE_TOOL_ANNOTATIONS,
+        meta=RESET_TOOL_META,
+    )
+    async def cs_reset_data(
+        ctx: Context,
+        confirm: Annotated[Literal["RESET"], Field(description=agent_text.DELETE_CONFIRM)],
+    ) -> ResetReceipt | InputRequiredResult:
+        pending = await require_write_approval(
+            ctx,
+            tool_name="cs_reset_data",
+            details=_operation_details(confirm=confirm),
+            arguments={"confirm": confirm},
+        )
+        if pending is not None:
+            return pending
+        await call_cs("reset_data")
+        return cast(
+            ResetReceipt,
+            {
+                "reset_outcome": "accepted",
+                "next_step": agent_text.RESET_ACCEPTED_NEXT_STEP,
+            },
+        )
 
     @tool(
         title=agent_text.GET_TEAM_SERVER_TITLE,

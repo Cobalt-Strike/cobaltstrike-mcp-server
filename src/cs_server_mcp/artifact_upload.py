@@ -1,8 +1,8 @@
-"""One-time upload links that store a PUT body as a team-server artifact.
+"""One-time upload links for team-server artifacts and Payload Store items.
 
-The Cobalt Strike REST API has no upload call; it lists whatever its artifacts directory
-holds, so the body is written there directly and this server must share the team
-server's host.
+Artifact files are written directly to the artifacts directory this server shares with the
+team server because the REST API has no upload call for them. Payload Store uploads use the
+REST endpoint and only the one-time link lives here.
 """
 
 from __future__ import annotations
@@ -16,12 +16,14 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, Literal
 
 from cs_server_mcp import agent_text
 from cs_server_mcp.file_transfer import FILES_ROUTE
 from cs_server_mcp.tool_errors import InvalidArgument
 
 _PATH_SEPARATORS = re.compile(r"[\\/]")
+UploadKind = Literal["artifact", "payload_store"]
 
 
 @dataclass
@@ -29,6 +31,8 @@ class UploadSlot:
     token: str
     name: str
     expires_at: datetime
+    kind: UploadKind = "artifact"
+    payload_store_metadata: dict[str, Any] | None = None
 
     @property
     def url_path(self) -> str:
@@ -44,11 +48,21 @@ class UploadSlots:
         self.ttl_seconds = ttl_seconds
         self._slots: dict[str, UploadSlot] = {}
 
-    def open(self, *, name: str) -> UploadSlot:
+    def open(
+        self,
+        *,
+        name: str,
+        kind: UploadKind = "artifact",
+        metadata: dict[str, Any] | None = None,
+    ) -> UploadSlot:
+        if kind == "payload_store" and metadata is None:
+            raise ValueError("a payload-store upload slot needs metadata")
         slot = UploadSlot(
             token=secrets.token_urlsafe(32),
             name=name,
             expires_at=datetime.now(UTC) + timedelta(seconds=self.ttl_seconds),
+            kind=kind,
+            payload_store_metadata=dict(metadata) if metadata is not None else None,
         )
         self._slots[slot.token] = slot
         asyncio.get_running_loop().call_later(self.ttl_seconds, self._slots.pop, slot.token, None)
@@ -75,6 +89,18 @@ def artifact_upload_name(name: str) -> str:
         raise InvalidArgument(agent_text.ARTIFACT_NAME_INVALID)
     if _PATH_SEPARATORS.search(candidate):
         raise InvalidArgument(agent_text.ARTIFACT_NAME_HAS_DIRECTORIES.format(candidate=candidate))
+    return candidate
+
+
+def payload_store_name(name: str) -> str:
+    """The payload-store key must also be safe in a single URL path segment."""
+    candidate = name.strip()
+    if not candidate or candidate in {".", ".."} or "\x00" in candidate:
+        raise InvalidArgument(agent_text.PAYLOAD_STORE_NAME_INVALID)
+    if _PATH_SEPARATORS.search(candidate):
+        raise InvalidArgument(
+            agent_text.PAYLOAD_STORE_NAME_HAS_DIRECTORIES.format(candidate=candidate)
+        )
     return candidate
 
 

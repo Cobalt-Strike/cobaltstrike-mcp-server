@@ -27,5 +27,11 @@ commands:
     - exit
     - shell
 
+writes:
+  default: ask
+  allow: []
+  ask: []
+  deny: []
+
 artifacts:
   directory: ../server/rest-server/restapi/artifacts

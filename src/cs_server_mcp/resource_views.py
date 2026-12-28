@@ -143,6 +143,7 @@ def present_beacon_list(
 
 
 ARTIFACT_REFERENCE_PREFIX = "@artifacts/"
+PAYLOAD_STORE_REFERENCE_PREFIX = "@payload:"
 
 
 def present_artifact(row: Any) -> dict[str, Any]:
@@ -155,6 +156,14 @@ def present_artifact_size(row: Mapping[str, Any], directory: Path) -> dict[str, 
     does not show leaves the row without a size rather than failing the listing."""
     size = _stored_artifact_size(directory, row["artifact_reference"])
     return dict(row) if size is None else {**row, "size_bytes": size}
+
+
+def present_payload_store_reference(row: Mapping[str, Any]) -> dict[str, Any]:
+    reference = identifier(row, "symbolicReference")
+    return {
+        "payload_name": reference.removeprefix(PAYLOAD_STORE_REFERENCE_PREFIX),
+        "payload_reference": reference,
+    }
 
 
 def _stored_artifact_size(directory: Path, reference: str) -> int | None:
@@ -225,6 +234,61 @@ def present_screenshot(row: Mapping[str, Any]) -> dict[str, Any]:
         "username": row.get("user"),
         "window_title": row.get("title"),
         "created_at": isoformat(row.get("timestamp")),
+    }
+
+
+def present_payload_generation(row: Mapping[str, Any]) -> dict[str, Any]:
+    size = row.get("size")
+    hashes = row.get("hashes")
+    name = optional_text(row.get("name")) or optional_text(row.get("payloadFileName"))
+    return {
+        "status": str(row.get("status") or ""),
+        "notes": optional_text(row.get("notes")) or optional_text(row.get("information")),
+        "payload_file_name": optional_text(row.get("payloadFileName")) or name,
+        "name": name,
+        "size": size if isinstance(size, int) and not isinstance(size, bool) else None,
+        "created": isoformat(row.get("created")),
+        "hashes": hashes if isinstance(hashes, Mapping) else None,
+    }
+
+
+def present_keystroke(row: Mapping[str, Any]) -> dict[str, Any]:
+    raw_presses = row.get("keystrokes")
+    presses = []
+    if isinstance(raw_presses, Sequence) and not isinstance(raw_presses, str | bytes):
+        for press in raw_presses:
+            if not isinstance(press, Mapping):
+                continue
+            keypress = press.get("keypress")
+            if not isinstance(keypress, str):
+                continue
+            title = press.get("title")
+            presses.append(
+                {"title": title if isinstance(title, str) else None, "keypress": keypress}
+            )
+    session = row.get("session")
+    return {
+        "keystroke_id": identifier(row, "id"),
+        "beacon_id": identifier(row, "bid"),
+        "hostname": optional_text(row.get("host")),
+        "username": optional_text(row.get("user")),
+        "window_title": optional_text(row.get("title")),
+        "desktop_session": session
+        if isinstance(session, int) and not isinstance(session, bool)
+        else None,
+        "created_at": isoformat(row.get("timestamp")),
+        "keystrokes": presses,
+    }
+
+
+def present_payload_store_metadata(lines: Mapping[str, Any]) -> dict[str, Any]:
+    entry = lines.get("entry")
+    metadata = lines.get("metadata")
+    entry_map = entry if isinstance(entry, Mapping) else None
+    return {
+        "payload_name": optional_text(entry_map.get("name")) if entry_map else None,
+        "entry": dict(entry_map) if entry_map else None,
+        "metadata": dict(metadata) if isinstance(metadata, Mapping) else {},
     }
 
 

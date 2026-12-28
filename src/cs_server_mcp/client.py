@@ -28,7 +28,24 @@ from cs_sdk_python.api_client.api import (
     ServerConfigApi,
 )
 from cs_sdk_python.api_client.exceptions import ApiException
-from cs_sdk_python.api_client.models import CommandDto, CredentialDto, LoginRequest
+from cs_sdk_python.api_client.models import (
+    CommandDto,
+    CredentialDto,
+    DnsListenerDto,
+    ExternalC2ListenerDto,
+    ForeignHttpListenerDto,
+    ForeignHttpsListenerDto,
+    HttpListenerDto,
+    HttpsListenerDto,
+    LoginRequest,
+    PayloadDto,
+    PayloadStagerDto,
+    PayloadStoreUploadDto,
+    PublishOutputDto,
+    SmbListenerDto,
+    TcpListenerDto,
+    UserDefinedC2ListenerDto,
+)
 from cs_sdk_python.api_client.rest import RESTResponse
 from pydantic import BaseModel, ValidationError
 
@@ -101,6 +118,47 @@ def _segment(value: str | int) -> str:
     if str(value) in {"", ".", ".."}:
         raise CobaltStrikeResponseError(agent_text.API_IDENTIFIER_INVALID)
     return str(value)
+
+
+# type name -> (request model, create operation, update operation)
+_LISTENER_SPECS: dict[str, tuple[type[BaseModel], str, str]] = {
+    "http": (HttpListenerDto, "add_http_listener", "update_http_listener"),
+    "https": (HttpsListenerDto, "add_https_listener", "update_https_listener"),
+    "dns": (DnsListenerDto, "add_dns_listener", "update_dns_listener"),
+    "smb": (SmbListenerDto, "add_smb_listener", "update_smb_listener"),
+    "tcp": (TcpListenerDto, "add_tcp_listener", "update_tcp_listener"),
+    "externalC2": (
+        ExternalC2ListenerDto,
+        "add_external_c2_listener",
+        "update_external_c2_listener",
+    ),
+    "foreignHttp": (
+        ForeignHttpListenerDto,
+        "add_foreign_http_listener",
+        "update_foreign_http_listener",
+    ),
+    "foreignHttps": (
+        ForeignHttpsListenerDto,
+        "add_foreign_https_listener",
+        "update_foreign_https_listener",
+    ),
+    "userDefinedC2": (
+        UserDefinedC2ListenerDto,
+        "add_user_defined_c2_listener",
+        "update_user_defined_c2_listener",
+    ),
+}
+
+
+def _listener_model(listener_type: str, config: dict[str, Any], *, name: str | None) -> BaseModel:
+    spec = _LISTENER_SPECS.get(listener_type)
+    if spec is None:
+        raise ValueError(f"unsupported listener_type '{listener_type}'")
+    model_class = spec[0]
+    data = dict(config)
+    if name is not None:
+        data["name"] = name
+    return model_class.from_dict(data)
 
 
 def _sdk_configuration(settings: Settings) -> Configuration:
@@ -324,6 +382,29 @@ class CobaltStrikeClient:
         # Raw JSON: ListenerBaseDto drops the read-only payload and error fields when dumped.
         return await self._raw_json(self.listeners.list_listeners_without_preload_content, list)
 
+    async def get_listener(self, name: str) -> dict[str, Any]:
+        return await self._raw_json(
+            self.listeners.get_listener_by_name_without_preload_content,
+            name=_segment(name),
+        )
+
+    async def create_listener(self, listener_type: str, config: dict[str, Any]) -> dict[str, Any]:
+        model = _listener_model(listener_type, config, name=None)
+        spec = _LISTENER_SPECS[listener_type]
+        operation = getattr(self.listeners, f"{spec[1]}_without_preload_content")
+        return await self._raw_json(operation, request_model=model)
+
+    async def update_listener(
+        self, name: str, listener_type: str, config: dict[str, Any]
+    ) -> dict[str, Any]:
+        model = _listener_model(listener_type, config, name=name)
+        spec = _LISTENER_SPECS[listener_type]
+        operation = getattr(self.listeners, f"{spec[2]}_without_preload_content")
+        return await self._raw_json(operation, name=_segment(name), request_model=model)
+
+    async def delete_listener(self, name: str) -> None:
+        await self._call(self.listeners.delete_listener, name=_segment(name))
+
     async def execute_console_command(
         self, bid: str, *, command: str, arguments: str | None
     ) -> dict[str, Any]:
@@ -343,6 +424,15 @@ class CobaltStrikeClient:
             bid=_segment(bid),
         )
 
+    async def list_beacon_task_details(self, bid: str) -> list[dict[str, Any]]:
+        # Raw JSON: TaskDetailDto cannot represent the live {taskStatus: NOT_FOUND} sentinel.
+        return await self._raw_json(
+            self.jobs.list_tasks_by_bid_without_preload_content,
+            list,
+            bid=_segment(bid),
+            format="structured",
+        )
+
     async def get_task(self, task_id: str) -> dict[str, Any]:
         # Structured format carries ps and ls results as tables. Raw JSON: TaskDetailDto
         # cannot represent the live {taskStatus: NOT_FOUND} sentinel or malformed timestamps.
@@ -350,6 +440,20 @@ class CobaltStrikeClient:
             self.jobs.get_task_by_id_without_preload_content,
             task_id=_segment(task_id),
             format="structured",
+        )
+
+    async def publish_task_log(self, task_id: str, message: str) -> None:
+        await self._call(
+            self.jobs.log,
+            task_id=_segment(task_id),
+            request_model=PublishOutputDto(message=message),
+        )
+
+    async def publish_task_error(self, task_id: str, message: str) -> None:
+        await self._call(
+            self.jobs.error,
+            task_id=_segment(task_id),
+            request_model=PublishOutputDto(message=message),
         )
 
     async def list_artifacts(self) -> list[dict[str, Any]]:
@@ -412,6 +516,147 @@ class CobaltStrikeClient:
             self.capture.get_screenshot_without_preload_content, screenshot_id, "image/png"
         )
 
+    async def generate_stager_payload(
+        self,
+        *,
+        listener_name: str,
+        architecture: str,
+        output: str,
+        payload_file_name: str | None = None,
+        hidden: bool = False,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "listenerName": listener_name,
+            "architecture": architecture,
+            "output": output,
+            "hidden": hidden,
+        }
+        if payload_file_name is not None:
+            fields["payloadFileName"] = payload_file_name
+        model = PayloadStagerDto.from_dict(fields)
+        return await self._raw_json(
+            self.artifacts.generate_stager_payload_without_preload_content,
+            request_model=model,
+        )
+
+    async def generate_stageless_payload(
+        self,
+        *,
+        listener_name: str,
+        architecture: str,
+        output: str,
+        exit_function: str = "Process",
+        system_call_method: str = "None",
+        use_listener_guard_rails: bool = True,
+        guard_rails: dict[str, str] | None = None,
+        http_library: str | None = None,
+        dns_comm_mode: str | None = None,
+        payload_file_name: str | None = None,
+        hidden: bool = False,
+        sleep_mask_cna: str | None = None,
+        udrl_cna: str | None = None,
+        options: dict[str, str] | None = None,
+        malleable_override: str | None = None,
+        files: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "listenerName": listener_name,
+            "useListenerGuardRails": use_listener_guard_rails,
+            "architecture": architecture,
+            "exitFunction": exit_function,
+            "systemCallMethod": system_call_method,
+            "output": output,
+            "hidden": hidden,
+        }
+        optional = {
+            "guardRails": guard_rails,
+            "httpLibrary": http_library,
+            "dnsCommMode": dns_comm_mode,
+            "payloadFileName": payload_file_name,
+            "sleepMaskCNA": sleep_mask_cna,
+            "udrlCNA": udrl_cna,
+            "options": options,
+            "malleableOverride": malleable_override,
+            "files": files,
+        }
+        fields.update({key: value for key, value in optional.items() if value is not None})
+        model = PayloadDto.from_dict(fields)
+        return await self._raw_json(
+            self.artifacts.generate_stageless_payload_without_preload_content,
+            request_model=model,
+        )
+
+    async def open_payload_file(self, payload_file_name: str) -> ResponseStream:
+        return await self._open_file(
+            self.artifacts.download_payload_without_preload_content,
+            payload_file_name,
+            "application/octet-stream",
+            param_name="file_name",
+        )
+
+    async def upload_payload_store_item(
+        self,
+        *,
+        name: str,
+        payload_type: str,
+        artifact_type: str,
+        architecture: str,
+        payload_base64: str,
+        listener_name: str | None = None,
+        shellcode_id: int | None = None,
+        hidden: bool = False,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "name": name,
+            "payloadType": payload_type,
+            "artifactType": artifact_type,
+            "architecture": architecture,
+            "payload": payload_base64,
+            "hidden": hidden,
+        }
+        if listener_name is not None:
+            fields["listenerName"] = listener_name
+        if shellcode_id is not None:
+            fields["shellcodeId"] = shellcode_id
+        model = PayloadStoreUploadDto.from_dict(fields)
+        return await self._raw_json(
+            self.artifacts.upload_payload_store_item_without_preload_content,
+            request_model=model,
+        )
+
+    async def get_payload_store_metadata(self, name: str) -> dict[str, Any]:
+        return await self._raw_json(
+            self.artifacts.get_payload_store_metadata_without_preload_content,
+            name=_segment(name),
+        )
+
+    async def list_keystrokes(self, beacon_id: str | None = None) -> list[dict[str, Any]]:
+        if beacon_id is None:
+            return await self._raw_json(self.capture.list_key_strokes_without_preload_content, list)
+        return await self._raw_json(
+            self.capture.get_key_strokes_by_bid_without_preload_content,
+            list,
+            bid=_segment(beacon_id),
+        )
+
+    async def delete_beacon(self, beacon_id: str) -> None:
+        await self._call(self.beacons.delete_beacon, bid=_segment(beacon_id))
+
+    async def delete_credential(self, credential_id: str) -> None:
+        await self._call(self.creds.delete_credential, id=_segment(credential_id))
+
+    async def delete_download(self, download_id: str) -> None:
+        await self._call(self.files.delete_download, id=_segment(download_id))
+
+    async def delete_screenshot(self, screenshot_id: str) -> None:
+        await self._call(self.capture.delete_screenshot, id=_segment(screenshot_id))
+
+    async def delete_keystroke(self, keystroke_id: str) -> None:
+        await self._call(self.capture.delete_keystrokes, id=_segment(keystroke_id))
+
+    async def reset_data(self) -> None:
+        await self._call(self.config.reset_data)
+
     async def get_teamserver_ip(self) -> str:
         value = await self._config_text(self.config.get_teamserver_ip_without_preload_content)
         try:
@@ -444,11 +689,16 @@ class CobaltStrikeClient:
         return value.strip()
 
     async def _open_file(
-        self, operation: SdkOperation, content_id: str, default_media_type: str
+        self,
+        operation: SdkOperation,
+        content_id: str,
+        default_media_type: str,
+        *,
+        param_name: str = "id",
     ) -> ResponseStream:
         response = await self._call(
             operation,
-            id=_segment(content_id),
+            **{param_name: _segment(content_id)},
             # aiohttp's timeout is a total deadline, so a large file needs more.
             timeout=max(self.timeout, 300.0),
         )

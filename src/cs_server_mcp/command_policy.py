@@ -84,7 +84,7 @@ def parse_env_rules(value: str) -> list[dict[str, str]]:
     return [parse_rule_text(entry.strip()) for entry in value.split(",") if entry.strip()]
 
 
-def build_approval_summary(*, command_name: str, arguments: str) -> str:
+def _shown_approval_arguments(arguments: str) -> str:
     shown = arguments[:_APPROVAL_ARGUMENTS_MAX_CHARS]
     truncated = len(arguments) > _APPROVAL_ARGUMENTS_MAX_CHARS
     if not shown:
@@ -93,10 +93,30 @@ def build_approval_summary(*, command_name: str, arguments: str) -> str:
         shown = agent_text.APPROVAL_ARGUMENTS_MULTILINE + shown
     if truncated:
         shown += agent_text.APPROVAL_ARGUMENTS_TRUNCATED
-    return agent_text.APPROVAL_SUMMARY.format(command_name=command_name, arguments=shown)
+    return shown
+
+
+def build_approval_summary(*, command_name: str, arguments: str) -> str:
+    return agent_text.APPROVAL_SUMMARY.format(
+        command_name=command_name, arguments=_shown_approval_arguments(arguments)
+    )
+
+
+def build_operation_approval_summary(*, tool_name: str, details: str) -> str:
+    return agent_text.WRITE_APPROVAL_SUMMARY.format(
+        tool_name=tool_name, details=_shown_approval_arguments(details)
+    )
 
 
 class CommandPolicyError(CommandSelectionError):
+    def __init__(self, code: str, message: str, *, rule: str | None, next_step: str):
+        super().__init__(code, message, next_step=next_step)
+        self.rule = rule
+
+
+class OperationPolicyError(CommandSelectionError):
+    """A write-tool policy or approval refusal, independent of any beacon command."""
+
     def __init__(self, code: str, message: str, *, rule: str | None, next_step: str):
         super().__init__(code, message, next_step=next_step)
         self.rule = rule
@@ -126,6 +146,31 @@ def approval_failure(outcome: ApprovalOutcome, *, rule: str | None) -> CommandPo
     return CommandPolicyError(
         agent_text.APPROVAL_FAILURE_CODE.format(outcome=outcome),
         agent_text.APPROVAL_FAILURE_MESSAGE.format(outcome=outcome),
+        rule=rule,
+        next_step=steps[outcome],
+    )
+
+
+def operation_policy_refusal(tool_name: str, *, rule: str | None) -> OperationPolicyError:
+    return OperationPolicyError(
+        "operation_not_permitted",
+        agent_text.WRITE_NOT_PERMITTED.format(tool_name=tool_name),
+        rule=rule,
+        next_step=agent_text.WRITE_NOT_PERMITTED_NEXT_STEP,
+    )
+
+
+def operation_approval_failure(
+    outcome: ApprovalOutcome, *, rule: str | None
+) -> OperationPolicyError:
+    steps = {
+        "declined": agent_text.WRITE_APPROVAL_DECLINED_NEXT_STEP,
+        "canceled": agent_text.WRITE_APPROVAL_CANCELED_NEXT_STEP,
+        "unavailable": agent_text.WRITE_APPROVAL_UNAVAILABLE_NEXT_STEP,
+    }
+    return OperationPolicyError(
+        agent_text.APPROVAL_FAILURE_CODE.format(outcome=outcome),
+        agent_text.WRITE_APPROVAL_FAILURE_MESSAGE.format(outcome=outcome),
         rule=rule,
         next_step=steps[outcome],
     )

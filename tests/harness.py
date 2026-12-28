@@ -34,6 +34,7 @@ def make_settings(**overrides: Any) -> Settings:
         "username": "mcp-service",
         "password": "hunter2",
         "command_policy": CommandPolicy(default="allow"),
+        "write_policy": CommandPolicy(default="allow"),
     }
     return Settings(**{**values, **overrides})
 

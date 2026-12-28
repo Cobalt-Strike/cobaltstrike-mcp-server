@@ -292,6 +292,14 @@ def present_execution_observation(task: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def present_task_detail(task: Mapping[str, Any]) -> dict[str, Any]:
+    """An observation plus the complete entries the detail endpoint carries."""
+    detail = present_execution_observation(task)
+    detail["results"] = [dict(entry) for entry in task.get("result") or []]
+    detail["errors"] = [dict(entry) for entry in task.get("error") or []]
+    return detail
+
+
 def untouched_in_progress(task: Mapping[str, Any]) -> bool:
     """In progress with no acknowledgement, output, or error: what a task Cobalt Strike
     created and never queued looks like for good. Only a detail record answers this; task

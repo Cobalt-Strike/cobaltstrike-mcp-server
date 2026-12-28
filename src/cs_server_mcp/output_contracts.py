@@ -103,6 +103,19 @@ class ExecutionHistory(RootModel[ExecutionObservation | ExecutionListPage]):
     model_config = ConfigDict(json_schema_extra={"type": "object"})
 
 
+class TaskDetailRecord(ExecutionObservation):
+    """One task with the full structured result and error entries it recorded."""
+
+    results: list[dict[str, Any]] = Field(description=agent_text.TASK_DETAIL_RESULTS)
+    errors: list[dict[str, Any]] = Field(description=agent_text.TASK_DETAIL_ERRORS)
+
+
+class TaskDetailListPage(ListPage):
+    """A page of complete task details, newest first."""
+
+    results: list[TaskDetailRecord]
+
+
 class ExecutionReceipt(Contract):
     """An accepted submission that can be followed with ``cs_read_command_output``."""
 
@@ -127,6 +140,15 @@ class ExecutionReceipt(Contract):
     )
     submitted_at: str | None = Field(description=agent_text.TIMESTAMP_DESCRIPTION)
     truncation: dict[str, Any] | None = _truncation_field()
+
+
+class TaskOutputReceipt(Contract):
+    """A task transcript entry accepted by Cobalt Strike."""
+
+    publish_outcome: Literal["published"]
+    task_id: str
+    output_kind: Literal["log", "error"]
+    next_step: str
 
 
 class RejectionDetail(Contract):
@@ -379,6 +401,126 @@ class ScreenshotTransfer(FileTransfer):
 
 class ArtifactUploadLink(Contract):
     """What ``cs_upload_artifact`` returns: a one-time link that stores the file PUT to it."""
+
+    url: str = Field(description=agent_text.ARTIFACT_UPLOAD_LINK_URL)
+    expires_at: str = Field(description=agent_text.TIMESTAMP_DESCRIPTION)
+    max_bytes: int = Field(description=agent_text.ARTIFACT_UPLOAD_LINK_MAX_BYTES)
+
+
+class ListenerRecord(Contract):
+    """One configured listener; common fields lead and type-specific fields pass through."""
+
+    name: str
+    payload: str | None = None
+    color: str | None = None
+    host: str | None = None
+    hosts: list[str] | None = None
+    port: str | int | None = None
+    profile: str | None = None
+    error: str | None = None
+
+
+class ListenerListPage(ListPage):
+    """A page of configured listeners sorted by name."""
+
+    results: list[ListenerRecord]
+
+
+class Listeners(RootModel[ListenerRecord | ListenerListPage]):
+    """One listener with listener_name, otherwise a page of listeners."""
+
+    model_config = ConfigDict(json_schema_extra={"type": "object"})
+
+
+class DeleteReceipt(Contract):
+    """A model record Cobalt Strike accepted for deletion."""
+
+    delete_outcome: Literal["deleted"]
+    resource_type: str
+    resource_id: str
+    next_step: str
+
+
+class ResetReceipt(Contract):
+    """The team server accepted a destructive data-model reset."""
+
+    reset_outcome: Literal["accepted"]
+    next_step: str
+
+
+class PayloadGenerationReceipt(Contract):
+    """A generated payload saved by Cobalt Strike and the name to fetch it by."""
+
+    status: str
+    notes: str | None
+    payload_file_name: str | None
+    name: str | None
+    size: int | None
+    created: str | None = Field(description=agent_text.TIMESTAMP_DESCRIPTION)
+    hashes: dict[str, Any] | None
+
+
+class PayloadTransfer(FileTransfer):
+    """A staged generated payload or payload-store item behind a one-time link."""
+
+    payload_file_name: str
+
+
+class KeystrokePress(Contract):
+    """One captured keystroke with the window title Cobalt Strike recorded."""
+
+    title: str | None
+    keypress: str
+
+
+class KeystrokeRecord(Contract):
+    """One captured keystroke session."""
+
+    keystroke_id: str
+    beacon_id: str
+    hostname: str | None
+    username: str | None
+    window_title: str | None
+    desktop_session: int | None
+    created_at: str | None = Field(description=agent_text.TIMESTAMP_DESCRIPTION)
+    keystrokes: list[KeystrokePress]
+
+
+class KeystrokeListPage(ListPage):
+    """A page of keystroke sessions, newest first."""
+
+    results: list[KeystrokeRecord]
+
+
+class Keystrokes(RootModel[KeystrokeRecord | KeystrokeListPage]):
+    """One keystroke session with keystroke_id, otherwise a page of sessions."""
+
+    model_config = ConfigDict(json_schema_extra={"type": "object"})
+
+
+class PayloadStoreReference(Contract):
+    """One payload-store item and the @payload:name reference commands use."""
+
+    payload_name: str
+    payload_reference: str
+
+
+class PayloadStoreListPage(ListPage):
+    """A page of payload-store references sorted by payload name."""
+
+    results: list[PayloadStoreReference]
+
+
+class PayloadStoreMetadataRecord(Contract):
+    """One payload-store entry and its build metadata."""
+
+    payload_name: str | None
+    entry: dict[str, Any] | None
+    metadata: dict[str, Any]
+
+
+class PayloadStoreUploadLink(Contract):
+    """A one-time link that sends a file to the server's Payload Store."""
 
     url: str = Field(description=agent_text.ARTIFACT_UPLOAD_LINK_URL)
     expires_at: str = Field(description=agent_text.TIMESTAMP_DESCRIPTION)

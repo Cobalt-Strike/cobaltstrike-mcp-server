@@ -45,6 +45,12 @@ LIST_COMMAND_EXECUTIONS_TITLE = "List command executions"
 
 READ_COMMAND_OUTPUT_TITLE = "Read command output"
 
+LIST_BEACON_TASK_DETAILS_TITLE = "List beacon task details"
+
+PUBLISH_TASK_LOG_TITLE = "Publish task log"
+
+PUBLISH_TASK_ERROR_TITLE = "Publish task error"
+
 LIST_ARTIFACTS_TITLE = "List artifacts"
 
 UPLOAD_ARTIFACT_TITLE = "Upload artifact"
@@ -155,6 +161,41 @@ can shift earlier lines: page with an old start_line once the status is
 terminal, else reread from line 1. A read with nothing new may wait
 for a check-in due soon; else its status notice says when the beacon is
 next expected (do not read before then) or what to check first.
+"""
+
+LIST_BEACON_TASK_DETAILS = """\
+List one beacon's tasks with their full structured output and errors.
+
+Rows carry the execution metadata from cs_list_command_executions plus
+result_count, error_count, tactics, acknowledgements, results, and errors.
+Unlike cs_read_command_output's plain-text pagination, results and errors are
+the structured entries Cobalt Strike recorded, so this listing can be large.
+Rows are newest first; limit and offset page over complete tasks, and status
+filters by execution_status. The beacon must exist. Use
+cs_read_command_output when a readable, line-paged transcript is wanted.
+"""
+
+PUBLISH_TASK_LOG = """\
+Publish a text message to an existing task's transcript as a log entry.
+
+This adds a result entry to the existing task record. It does not send a new
+task to the beacon or require a running command. A log entry is not an error;
+reread because Cobalt Strike may apply the update after a short delay. Supply
+the task ID and a nonempty message. The write policy may refuse or require
+approval. A success receipt names the task and reports publish_outcome=
+published; reread the task with cs_list_beacon_task_details to confirm it.
+"""
+
+PUBLISH_TASK_ERROR = """\
+Publish a text message to an existing task's transcript as an error entry.
+
+This adds an error entry to the existing task record. It does not send a new
+task to the beacon, but it changes task state: Cobalt Strike can mark the task
+failed and make this message its execution_status_message. Use
+cs_publish_task_log for normal output. Supply the task ID and a nonempty
+message. The write policy may refuse or require approval. A success receipt
+names the task and reports publish_outcome=published; reread the task with
+cs_list_beacon_task_details to confirm it.
 """
 
 LIST_ARTIFACTS = """\
@@ -407,6 +448,45 @@ READ_COMMAND_OUTPUT_START_LINE = (
 )
 
 READ_COMMAND_OUTPUT_MAX_LINES = "Maximum lines to return. Default: {default}. Max: {max}."
+
+LIST_BEACON_TASK_DETAILS_BEACON_ID = (
+    "ID of an existing beacon whose tasks to list, from cs_list_beacons."
+)
+
+LIST_BEACON_TASK_DETAILS_STATUS = (
+    "Only tasks whose current execution_status equals this value, lowercased. Omit for all "
+    "statuses."
+)
+
+PUBLISH_TASK_LOG_TASK_ID = (
+    "Task (command execution) ID whose transcript receives the entry, from a submission "
+    "receipt or cs_list_command_executions."
+)
+
+PUBLISH_TASK_LOG_MESSAGE = "Nonempty text to append to the task's result output."
+
+PUBLISH_TASK_ERROR_TASK_ID = (
+    "Task (command execution) ID whose transcript receives the entry, from a submission "
+    "receipt or cs_list_command_executions."
+)
+
+PUBLISH_TASK_ERROR_MESSAGE = "Nonempty text to append to the task's error output."
+
+TASK_LOG_PUBLISHED_NEXT_STEP = (
+    "Re-read the task with cs_list_beacon_task_details to confirm the log entry is present."
+)
+
+TASK_ERROR_PUBLISHED_NEXT_STEP = (
+    "Re-read the task with cs_list_beacon_task_details to confirm the error entry is present."
+)
+
+TASK_DETAIL_RESULTS = (
+    "The task's structured result entries as Cobalt Strike recorded them; may be empty."
+)
+
+TASK_DETAIL_ERRORS = (
+    "The task's structured error entries as Cobalt Strike recorded them; may be empty."
+)
 
 UPLOAD_ARTIFACT_ARTIFACT_NAME = (
     "File name to store the artifact under, without directories, such as stage.ps1. It is "
@@ -833,6 +913,33 @@ APPROVAL_UNAVAILABLE_NEXT_STEP = (
 APPROVAL_SUMMARY = """\
 Command:   {command_name}
 Arguments: {arguments}"""
+
+WRITE_NOT_PERMITTED = "Operation {tool_name!r} is not permitted by the MCP writes policy"
+
+WRITE_NOT_PERMITTED_NEXT_STEP = (
+    "This refusal is final: do not retry this operation. Reads and operations the writes "
+    "policy allows stay available."
+)
+
+WRITE_APPROVAL_FAILURE_MESSAGE = "Operation approval {outcome}"
+
+WRITE_APPROVAL_DECLINED_NEXT_STEP = (
+    "The user declined. Do not retry this operation unless the user asks again."
+)
+
+WRITE_APPROVAL_CANCELED_NEXT_STEP = (
+    "The user dismissed the prompt without deciding. Ask before retrying."
+)
+
+WRITE_APPROVAL_UNAVAILABLE_NEXT_STEP = (
+    "This MCP client cannot show approval prompts, so operations that need approval cannot "
+    "run from it. Tell the user; they can use a client with MCP elicitation or list the tool "
+    "under writes.allow in the MCP server config."
+)
+
+WRITE_APPROVAL_SUMMARY = """\
+Operation: {tool_name}
+Arguments: {details}"""
 
 APPROVAL_ARGUMENTS_NONE = "none"
 
@@ -1278,3 +1385,345 @@ HTTP_FAILURE_REASON = " {reason}"
 HTTP_FAILURE_DETAIL = ": {detail}"
 
 SELECTION_ERROR_TEXT = "{message}. {next_step}"
+
+
+# ---- Listener, payload, keystroke, deletion, and payload-store tools ---------------------------
+
+LIST_LISTENERS_TITLE = "List listeners"
+CREATE_LISTENER_TITLE = "Create listener"
+UPDATE_LISTENER_TITLE = "Update listener"
+DELETE_LISTENER_TITLE = "Delete listener"
+GENERATE_STAGER_PAYLOAD_TITLE = "Generate stager payload"
+GENERATE_STAGELESS_PAYLOAD_TITLE = "Generate stageless payload"
+FETCH_PAYLOAD_TITLE = "Fetch payload"
+LIST_KEYSTROKES_TITLE = "List keystrokes"
+DELETE_KEYSTROKE_TITLE = "Delete keystrokes"
+DELETE_BEACON_TITLE = "Delete beacon"
+DELETE_CREDENTIAL_TITLE = "Delete credential"
+DELETE_DOWNLOAD_TITLE = "Delete download"
+DELETE_SCREENSHOT_TITLE = "Delete screenshot"
+RESET_DATA_TITLE = "Reset data"
+LIST_PAYLOAD_STORE_TITLE = "List payload store"
+UPLOAD_PAYLOAD_STORE_TITLE = "Upload payload store item"
+GET_PAYLOAD_STORE_METADATA_TITLE = "Get payload store metadata"
+
+LIST_LISTENERS = """\
+List listeners, or get one when listener_name is given.
+
+Each record is the listener's Cobalt Strike configuration: name, payload,
+color, host, hosts, port, profile, status, and other type-specific fields such
+as hostRotationStrategy, guardRails, and error. Extra fields are preserved.
+Listings are sorted by name and paged with limit and offset. Get a listener
+before updating or deleting it.
+"""
+
+CREATE_LISTENER = """\
+Create a Cobalt Strike listener through the type-specific REST endpoint.
+
+listener_type selects the endpoint; config contains that endpoint's listener
+DTO fields in camelCase. Required by type: http/https: name, color, hosts,
+host, ignoreProxySettings; dns: name, color, hosts, host; smb: name, color,
+pipename; tcp and external_c2: name, color, port, localHostOnly;
+foreign_http and foreign_https: name, color, host, port; user_defined_c2:
+name, color, port, localHostOnly, debugOnly, udc2Bof. Optional fields include
+httpPort, httpBindPort, httpHostHeader, hostRotationStrategy,
+maxRetryStrategy, profile, guardRails, httpProxy, template, and payload.
+Invalid configuration is rejected before the request. Returns the configured
+listener. This changes server state.
+"""
+
+UPDATE_LISTENER = """\
+Replace an existing listener using listener_name and the same config shape as
+cs_create_listener.
+
+config uses the listener's camelCase REST DTO fields and must include every
+required field for listener_type. If config contains name it must match
+listener_name. Cobalt Strike updates a listener by stopping and recreating it.
+Returns the updated listener. This changes server state.
+"""
+
+DELETE_LISTENER = """\
+Delete the Cobalt Strike listener named listener_name.
+
+Check it with cs_list_listeners first: Cobalt Strike removes the listener from
+the team server. Returns delete_outcome=deleted. A missing listener is an
+error.
+"""
+
+GENERATE_STAGER_PAYLOAD = """\
+Generate a stager payload from a listener and save it in the server-side
+payload store.
+
+Provide listener_name, architecture (x86 or x64), output, and optionally
+payload_file_name and hidden. Supported outputs are C, C#, COM Scriptlet,
+Java, Perl, PowerShell, PowerShell Command, Python, Raw, Ruby, VBA, and Veil.
+Returns status, notes, payload_file_name, name, size, created, and hashes;
+download the result with cs_fetch_payload using payload_file_name. A
+generation failure is returned as an error. This changes server state.
+"""
+
+GENERATE_STAGELESS_PAYLOAD = """\
+Generate a stageless payload from a listener and save it in the server-side
+payload store.
+
+listener_name, architecture (x86 or x64), and output are required. Supported
+outputs are C, C#, CSRL, Java, Perl, Python, Raw, Ruby, and VBA. Optional
+settings are exit_function (Process or Thread), system_call_method, guard
+rails, HTTP library, DNS comm mode, payload_file_name, hidden, sleep-mask and
+UDRL CNA references, user-defined options, a Malleable profile override, and
+its files. Returns status, notes, payload_file_name, name, size, created, and
+hashes; download with cs_fetch_payload. This changes server state.
+"""
+
+FETCH_PAYLOAD = """\
+Get a one-time link to download a generated payload or a payload-store item.
+
+payload_file_name is the payloadFileName from a generation result or a name
+from cs_list_payload_store. GET url with any HTTP client, such as curl -o
+<file> <url>, and compare the saved file with sha256. The link works once,
+expires five minutes after this call at expires_at, and is deleted after the
+first fetch or on expiry. Use cs_get_payload_store_metadata for metadata.
+"""
+
+LIST_KEYSTROKES = """\
+List captured keystroke sessions, or get one when keystroke_id is given.
+
+Rows carry keystroke_id, beacon_id, hostname, username, window_title,
+desktop_session, created_at, and keystrokes (ordered entries with title and
+keypress). Results are newest first and paged with limit and offset. Use
+beacon_id to query one beacon; search_regex matches hostname, username,
+window_title, and keystroke text. A single-ID lookup ignores the filters.
+"""
+
+DELETE_KEYSTROKE = """\
+Delete the captured keystrokes session keystroke_id from the team server.
+
+List it with cs_list_keystrokes first. Returns delete_outcome=deleted. A
+missing session is an error.
+"""
+
+DELETE_BEACON = """\
+Remove beacon_id from the team server's beacon model.
+
+This does not terminate the beacon process; task exit first if needed. It can
+reappear when it checks in again. Returns delete_outcome=deleted. A missing
+beacon is an error.
+"""
+
+DELETE_CREDENTIAL = """\
+Delete the stored credential credential_id.
+
+List it with cs_list_credentials first. Returns delete_outcome=deleted. A
+missing credential is an error.
+"""
+
+DELETE_DOWNLOAD = """\
+Delete download_id from the downloads model, including its stored file record.
+
+List it with cs_list_downloads; in-progress transfers have no download_id and
+cannot be deleted here. Returns delete_outcome=deleted. A missing download is
+an error.
+"""
+
+DELETE_SCREENSHOT = """\
+Delete screenshot_id from the screenshots model.
+
+List it with cs_list_screenshots first. Returns delete_outcome=deleted. A
+missing screenshot is an error.
+"""
+
+RESET_DATA = """\
+Reset the team server data model, clearing listeners, credentials, downloads,
+screenshots, keystrokes, and other operator state.
+
+This is irreversible and affects every operator. Supply confirm="RESET"
+exactly. Returns reset_outcome=accepted.
+"""
+
+LIST_PAYLOAD_STORE = """\
+List payload-store items available to commands as @payload:name references.
+
+Each result carries payload_name and payload_reference. Only @payload:
+references from the artifact listing are included, sorted by payload_name;
+search_regex matches payload_name. The listing is paged with limit and
+offset. Metadata is not included: use cs_get_payload_store_metadata for one
+item or cs_fetch_payload to download bytes.
+"""
+
+UPLOAD_PAYLOAD_STORE = """\
+Get a one-time link that stores a file as a new payload-store item.
+
+Supply payload_name, payload_type, artifact_type, architecture, and optional
+listener_name, shellcode_id, and hidden. Send the bytes as an HTTP PUT to url,
+for example curl --fail-with-body -T <file> <url>. The link works once,
+expires five minutes after this call at expires_at, and accepts at most
+max_bytes. Only HTTP 201 confirms the store; its JSON returns payload_name,
+entry, size_bytes, and sha256. A failed PUT needs a new link.
+"""
+
+GET_PAYLOAD_STORE_METADATA = """\
+Read the stored entry and build metadata for one payload-store item.
+
+payload_name is a name from cs_list_payload_store. The result carries
+payload_name, entry, and metadata; metadata is empty when Cobalt Strike has
+none. Generate or upload an item first.
+"""
+
+LISTENER_NAME = "Listener name, as cs_list_listeners reports."
+
+LISTENER_TYPE = (
+    "Listener type and REST endpoint: http, https, dns, smb, tcp, externalC2, foreignHttp, "
+    "foreignHttps, or userDefinedC2."
+)
+
+LISTENER_CONFIG = (
+    "Listener configuration object in the REST DTO's camelCase field names. See the tool "
+    "description for required fields for listener_type."
+)
+
+LISTENER_FETCH_NAME = "Listener name to read; omit to list all listeners."
+
+PAYLOAD_LISTENER_NAME = "Listener name the generated payload calls back to."
+
+PAYLOAD_ARCHITECTURE = "Payload architecture: x86 or x64."
+
+STAGER_OUTPUT = (
+    "Output format: C, C#, COM Scriptlet, Java, Perl, PowerShell, PowerShell Command, Python, "
+    "Raw, Ruby, VBA, or Veil."
+)
+
+STAGELESS_OUTPUT = "Output format: C, C#, CSRL, Java, Perl, Python, Raw, Ruby, or VBA."
+
+PAYLOAD_FILE_NAME = (
+    "File name to save in the server-side generated payload directory; when omitted, Cobalt "
+    "Strike generates one."
+)
+
+PAYLOAD_FETCH_NAME = (
+    "Payload file name from a generation result or a payload-store item name from "
+    "cs_list_payload_store."
+)
+
+PAYLOAD_HIDDEN = "Hide the generated payload from the normal payload-store listing."
+
+PAYLOAD_EXIT_FUNCTION = (
+    "Exit behavior: Process to terminate the process or Thread to terminate the thread."
+)
+
+PAYLOAD_SYSCALL_METHOD = "System-call method: None, Direct, or Indirect."
+
+PAYLOAD_USE_LISTENER_GUARD_RAILS = (
+    "Use the listener's guard rails when true; set false and supply guard_rails to override."
+)
+
+PAYLOAD_GUARD_RAILS = (
+    "Guard-rail object with ipAddress, userName, serverName, and domain. Used when "
+    "use_listener_guard_rails is false."
+)
+
+PAYLOAD_HTTP_LIBRARY = (
+    "HTTP library for HTTP(S) beacons: wininet or winhttp; omit to use the profile."
+)
+
+PAYLOAD_DNS_COMM_MODE = "DNS communication mode: dns or dns-over-https; omit to use the profile."
+
+PAYLOAD_SLEEP_MASK_CNA = "Sleep-mask override CNA reference, such as @artifacts/path/sleepmask.cna."
+
+PAYLOAD_UDRL_CNA = "UDRL override CNA reference, such as @artifacts/path/udrl.cna."
+
+PAYLOAD_OPTIONS = "Optional string-valued map of user-defined hook options."
+
+PAYLOAD_MALLEABLE_OVERRIDE = (
+    "Malleable profile override as @files/filename.mpo, with contents in files."
+)
+
+PAYLOAD_FILES = "Map of file name to base64 content; required when malleable_override uses @files/."
+
+KEYSTROKE_ID = "Keystroke session ID from cs_list_keystrokes."
+
+KEYSTROKE_BEACON_ID = (
+    "Only keystrokes from this beacon ID; omit to list all beacons. This is a filter and an "
+    "unknown ID returns an empty page."
+)
+
+KEYSTROKE_SEARCH_FIELDS: Mapping[str, str] = {
+    "hostname": "hostname",
+    "username": "username",
+    "window_title": "window title",
+    "keystrokes": "keystroke text",
+}
+
+PAYLOAD_STORE_SEARCH_FIELDS: Mapping[str, str] = {
+    "payload_name": "payload name",
+}
+
+PAYLOAD_STORE_NAME = (
+    "Payload-store item name; the store key and the name in @payload:name. Must be a bare name "
+    "without path separators."
+)
+
+PAYLOAD_STORE_GET_NAME = "Payload-store item name from cs_list_payload_store."
+
+PAYLOAD_STORE_PAYLOAD_TYPE = (
+    "Payload type recorded by Cobalt Strike, such as Beacon (MSVC), Beacon (LLVM), or Beacon."
+)
+
+PAYLOAD_STORE_ARTIFACT_TYPE = (
+    "Artifact type recorded by Cobalt Strike, such as shellcode, exe, dll, raw, or powershell."
+)
+
+PAYLOAD_STORE_ARCHITECTURE = "Architecture recorded for the payload, such as x86 or x64."
+
+PAYLOAD_STORE_LISTENER_NAME = "Optional listener associated with this payload-store item."
+
+PAYLOAD_STORE_SHELLCODE_ID = "Optional explicit shellcode ID."
+
+PAYLOAD_STORE_HIDDEN = "Hide this item from the normal payload-store listing."
+
+PAYLOAD_STORE_NAME_INVALID = "The payload_name must be a nonempty bare name such as payload.bin."
+
+PAYLOAD_STORE_NAME_HAS_DIRECTORIES = (
+    "The payload_name must be a bare name without directories: {candidate}"
+)
+
+PAYLOAD_STORE_UPLOAD_FAILED_NEXT_STEP = (
+    "Call cs_upload_payload_store again for a new link, then verify the item with "
+    "cs_list_payload_store."
+)
+
+DELETE_CONFIRM = "Must be exactly RESET; confirms the irreversible data-model reset."
+
+RESET_ACCEPTED_NEXT_STEP = (
+    "The reset request was accepted. Re-read cs_list_beacons, cs_list_listeners, and other "
+    "listings before continuing; the data is gone."
+)
+
+DELETE_BEACON_NEXT_STEP = (
+    "Relist with cs_list_beacons after a short delay; removal from the model is asynchronous."
+)
+
+DELETE_CREDENTIAL_NEXT_STEP = "Relist with cs_list_credentials to confirm the credential is gone."
+
+DELETE_DOWNLOAD_NEXT_STEP = "Relist with cs_list_downloads to confirm the download is gone."
+
+DELETE_SCREENSHOT_NEXT_STEP = "Relist with cs_list_screenshots to confirm the screenshot is gone."
+
+DELETE_KEYSTROKE_NEXT_STEP = "Relist with cs_list_keystrokes to confirm the session is gone."
+
+DELETE_LISTENER_NEXT_STEP = "Relist with cs_list_listeners to confirm the listener is gone."
+
+REQUEST_MODEL_REJECTED = "The request fields did not validate: {problems}"
+
+LISTENER_CONFIG_NAME_MISMATCH = "config.name must match listener_name when both are supplied."
+
+PAYLOAD_FILE_NAME_INVALID = (
+    "The payload_file_name must be a nonempty bare file name without path separators."
+)
+
+DELETE_BEACON_ARG = "Beacon ID to remove from the team server model, from cs_list_beacons."
+
+DELETE_CREDENTIAL_ARG = "Credential ID to delete, from cs_list_credentials."
+
+DELETE_DOWNLOAD_ARG = "Completed download ID to delete, from cs_list_downloads."
+
+DELETE_SCREENSHOT_ARG = "Screenshot ID to delete, from cs_list_screenshots."
